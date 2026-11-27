@@ -57,6 +57,9 @@ AudioService::~AudioService() {
     if (output_resampler_ != nullptr) {
         esp_ae_rate_cvt_close(output_resampler_);
     }
+    if (pcm_output_resampler_ != nullptr) {
+        esp_ae_rate_cvt_close(pcm_output_resampler_);
+    }
 }
 
 void AudioService::Initialize(AudioCodec* codec) {
@@ -378,6 +381,64 @@ void AudioService::OpusCodecTask() {
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->timestamp = packet->timestamp;
 
+            if (packet->is_pcm) {
+                // Raw S16_LE PCM playback path (used by Wyoming TTS / announcements)
+                int src_rate = packet->sample_rate > 0 ? packet->sample_rate : codec_->output_sample_rate();
+                int channels = packet->channels > 0 ? packet->channels : 1;
+                int width = packet->sample_width > 0 ? packet->sample_width : 2;
+                if (width == 2 && packet->payload.size() >= (size_t)(width * channels)) {
+                    size_t frame_count = packet->payload.size() / (width * channels);
+                    task->pcm.resize(frame_count);
+                    const int16_t* src = reinterpret_cast<const int16_t*>(packet->payload.data());
+                    if (channels == 1) {
+                        std::memcpy(task->pcm.data(), src, frame_count * sizeof(int16_t));
+                    } else {
+                        for (size_t i = 0; i < frame_count; ++i) {
+                            int32_t sum = 0;
+                            for (int c = 0; c < channels; ++c) {
+                                sum += src[i * channels + c];
+                            }
+                            task->pcm[i] = static_cast<int16_t>(sum / channels);
+                        }
+                    }
+
+                    if (src_rate != codec_->output_sample_rate()) {
+                        if (pcm_output_resampler_ == nullptr || pcm_output_resampler_rate_ != src_rate) {
+                            if (pcm_output_resampler_ != nullptr) {
+                                esp_ae_rate_cvt_close(pcm_output_resampler_);
+                                pcm_output_resampler_ = nullptr;
+                            }
+                            esp_ae_rate_cvt_cfg_t cfg = RATE_CVT_CFG(src_rate, codec_->output_sample_rate(), ESP_AUDIO_MONO);
+                            auto rret = esp_ae_rate_cvt_open(&cfg, &pcm_output_resampler_);
+                            if (pcm_output_resampler_ != nullptr) {
+                                pcm_output_resampler_rate_ = src_rate;
+                                ESP_LOGI(TAG, "PCM output resampler configured: %d -> %d Hz", src_rate, codec_->output_sample_rate());
+                            } else {
+                                ESP_LOGE(TAG, "Failed to open PCM resampler (%d -> %d): %d", src_rate, codec_->output_sample_rate(), rret);
+                            }
+                        }
+                        if (pcm_output_resampler_ != nullptr && !task->pcm.empty()) {
+                            uint32_t max_out = 0;
+                            esp_ae_rate_cvt_get_max_out_sample_num(pcm_output_resampler_, task->pcm.size(), &max_out);
+                            std::vector<int16_t> resampled(max_out);
+                            uint32_t actual_out = max_out;
+                            esp_ae_rate_cvt_process(pcm_output_resampler_, (esp_ae_sample_t)task->pcm.data(), task->pcm.size(),
+                                                    (esp_ae_sample_t)resampled.data(), &actual_out);
+                            resampled.resize(actual_out);
+                            task->pcm = std::move(resampled);
+                        }
+                    }
+
+                    lock.lock();
+                    if (!task->pcm.empty()) {
+                        audio_playback_queue_.push_back(std::move(task));
+                        audio_queue_cv_.notify_all();
+                    }
+                    debug_statistics_.decode_count++;
+                } else {
+                    lock.lock();
+                }
+            } else {
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             if (opus_decoder_ != nullptr) {
                 task->pcm.resize(decoder_frame_size_);
@@ -421,6 +482,7 @@ void AudioService::OpusCodecTask() {
                 lock.lock();
             }
             debug_statistics_.decode_count++;
+            }
         }
         /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) {
@@ -434,7 +496,21 @@ void AudioService::OpusCodecTask() {
             packet->sample_rate = 16000;
             packet->timestamp = task->timestamp;
 
-            if (opus_encoder_ != nullptr && task->pcm.size() == encoder_frame_size_) {
+            if (raw_pcm_mode_ && task->type == kAudioTaskTypeEncodeToSendQueue) {
+                packet->is_pcm = true;
+                packet->channels = 1;
+                packet->sample_width = sizeof(int16_t);
+                const auto* bytes = reinterpret_cast<const uint8_t*>(task->pcm.data());
+                packet->payload.assign(bytes, bytes + task->pcm.size() * sizeof(int16_t));
+                {
+                    std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                    audio_send_queue_.push_back(std::move(packet));
+                }
+                if (callbacks_.on_send_queue_available) {
+                    callbacks_.on_send_queue_available();
+                }
+                debug_statistics_.encode_count++;
+            } else if (opus_encoder_ != nullptr && task->pcm.size() == encoder_frame_size_) {
                 std::vector<uint8_t> buf(encoder_outbuf_size_);
                 esp_audio_enc_in_frame_t in = {
                     .buffer = (uint8_t *)(task->pcm.data()),
@@ -689,6 +765,11 @@ bool AudioService::IsIdle() {
     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
 }
 
+bool AudioService::IsPlaybackEmpty() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return audio_decode_queue_.empty() && audio_playback_queue_.empty();
+}
+
 void AudioService::WaitForPlaybackQueueEmpty() {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this]() { 
@@ -701,6 +782,9 @@ void AudioService::ResetDecoder() {
     std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_reset(opus_decoder_);
+    }
+    if (pcm_output_resampler_ != nullptr) {
+        esp_ae_rate_cvt_reset(pcm_output_resampler_);
     }
     decoder_lock.unlock();
     timestamp_queue_.clear();

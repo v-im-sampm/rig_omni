@@ -1,318 +1,320 @@
-# Home Assistant 与 MCP：初中物联网和人工智能课程包
+```markdown
+# Home Assistant and MCP: An IoT and AI Course Pack for Middle School
 
-> 适用对象：初中七至九年级；建议 8 课，每课 90 分钟（也可拆为 16 个 45 分钟课时）。
+> Audience: Grades 7–9; 8 lessons of 90 minutes each are recommended (or split into 16 lessons of 45 minutes each).
 >
-> 资料版本：2026-09-02。本资料以本仓库当前代码为准，并对照 Home Assistant 与 MCP 官方文档。
+> Document version: 2026-09-02. This material reflects the current code in this repository and is cross-checked against the official Home Assistant and MCP documentation.
 
-## 先说结论：哪些是“已支持”，哪些是“课程扩展”
+## Summary: What Is Supported and What Is a Course Extension?
 
-| 范围 | 当前状态 | 课堂定位 |
+| Scope | Current status | Classroom focus |
 | --- | --- | --- |
-| 自有平台的 HA 语音控制 | **需以平台后端核验**：Puppy 将语音交给平台；平台若已实现 HA 适配器，即可读取实体并调用 HA 服务 | 课程主线应是“关闭打印机的灯”；在平台接入已验证前不把它写成固件独立能力 |
-| RIG-Omni 的 MCP 服务端 | **已实现（固件）**：设备端可发现、调用工具；支持 `initialize`、`tools/list`、`tools/call` | 第二主线：AI 让 Puppy 移动、拍照、显示信息或读取自身状态 |
-| RIG-Omni 的 MQTT / WebSocket | **已实现（固件）**：Puppy 与语音服务端之间的通信 | 用于讲解联网、消息与远程控制；不是 HA MQTT Discovery 实现 |
-| RIG-Omni 作为 HA 原生设备 | **未实现**：仓库未包含 HA integration、MQTT Discovery；`home_assistant_domain` 为空 | 不等于平台不能控制 HA；两者是不同层级 |
-| Home Assistant 平台 | **可独立用于教学**：实体、设备、区域、仪表盘、自动化、MQTT 等 | 适合讲解“感知—判断—执行”的物联网系统 |
+| Voice control of HA through the proprietary platform | **Must be verified on the platform backend**: Puppy sends voice input to the platform; if the platform has an HA adapter, it can read entities and call HA services | The main course activity should be “turn off the printer light”; do not present it as an independent firmware capability until platform integration is verified |
+| RIG-Omni MCP server | **Implemented in firmware**: the device can expose and invoke tools; supports `initialize`, `tools/list`, and `tools/call` | Second course thread: AI can make Puppy move, take photos, display information, or read its own status |
+| RIG-Omni MQTT / WebSocket | **Implemented in firmware**: communication between Puppy and the voice server | Use it to teach networking, messaging, and remote control; it is not an HA MQTT Discovery implementation |
+| RIG-Omni as a native HA device | **Not implemented**: the repository contains no HA integration or MQTT Discovery implementation; `home_assistant_domain` is empty | This does not mean the platform cannot control HA; these are different layers |
+| Home Assistant platform | **Can be used independently for teaching**: entities, devices, areas, dashboards, automations, MQTT, and more | Suitable for teaching IoT systems through “sensing—reasoning—acting” |
 
-关键区分是：Puppy 的 **HA 控制应在自有平台服务端配置**，所以不能仅从本仓库判断平台已经支持哪些 HA 实体、授权方式或工具；固件的 **MCP** 则让平台可以进一步调用 Puppy 自己的工具。两条能力会由同一个语音对话协同，但执行目标不同。
+The key distinction is that **HA control for Puppy must be configured on the proprietary platform server**. Therefore, this repository alone cannot establish which HA entities, authorization methods, or tools the platform supports. Firmware **MCP** lets the platform invoke Puppy’s own tools. Both capabilities can work together in one voice conversation, but they control different targets.
 
-## 一、教师技术速览
+## 1. Technical Overview for Teachers
 
-### 1. Home Assistant 应讲什么
+### 1. What to Teach About Home Assistant
 
-Home Assistant 的设备集成会把设备能力表达为“实体（entity）”：例如温度、开关、门磁、灯光。教师可将“设备—实体—区域—仪表盘”理解成“教室—可观察/可控制的数据点—场地—可视化看板”。官方开发文档也将实体定义为对设备内部工作方式的抽象；例如灯、开关、传感器等标准实体拥有相应的控制动作。[设备与实体官方说明](https://developers.home-assistant.io/docs/architecture/devices-and-services/)
+Home Assistant integrations represent device capabilities as “entities,” such as temperature, switches, door sensors, and lights. Teachers can explain “device—entity—area—dashboard” as “classroom—observable/controllable data point—location—visual dashboard.” The official developer documentation also defines an entity as an abstraction of a device’s internal workings; standard entities such as lights, switches, and sensors provide corresponding actions.[Official overview of devices and entities](https://developers.home-assistant.io/docs/architecture/devices-and-services/)
 
-课堂最小知识集如下：
+The essential concepts for class are:
 
-| 概念 | 初中生说法 | 可做的课堂例子 |
+| Concept | In student-friendly terms | Classroom example |
 | --- | --- | --- |
-| 设备（Device） | 一台真实物品 | 温湿度传感器、智能插座、机器人 |
-| 实体（Entity） | 设备身上一个“能读或能控”的点 | `sensor.classroom_temperature`、`switch.fan` |
-| 状态与属性 | 当前数值与附加说明 | 温度 28℃、最后更新时间 |
-| 区域（Area） | 设备所在地点 | 教室、走廊、实验角 |
-| 仪表盘（Dashboard） | 全班可看的控制台 | 温湿度曲线、开关按钮、告警卡片 |
-| 自动化（Automation） | “如果……那么……”规则 | 温度超过阈值且上课中，就提示开窗 |
-| MQTT | 设备之间的“班级广播频道” | 传感器发布读数，平台订阅后显示/触发规则 |
+| Device | A real-world object | Temperature/humidity sensor, smart plug, robot |
+| Entity | A point on a device that can be read or controlled | `sensor.classroom_temperature`, `switch.fan` |
+| State and attributes | The current value and additional details | Temperature 28°C, last-updated time |
+| Area | Where a device is located | Classroom, hallway, lab corner |
+| Dashboard | A control panel the class can view | Temperature/humidity graph, switch button, alert card |
+| Automation | An “if…then…” rule | If the temperature exceeds a threshold during class, remind the teacher to open a window |
+| MQTT | A “class broadcast channel” for devices | A sensor publishes a reading; the platform subscribes and displays it or triggers a rule |
 
-自动化的核心结构是 **触发器（Trigger）—条件（Condition，可选）—动作（Action）**；这是把生活语言转成程序规则的最佳入口。[Home Assistant 自动化基础](https://www.home-assistant.io/docs/automation/basics/)
+The core structure of an automation is **Trigger—Condition (optional)—Action**. This is an ideal starting point for translating everyday language into program rules.[Home Assistant automation basics](https://www.home-assistant.io/docs/automation/basics/)
 
-建议的教学用 HA 能力范围：
+Suggested scope for teaching HA:
 
-1. 通过界面添加设备或演示实体，给实体命名并归入“教室”区域。
-2. 创建一个仪表盘：至少有数值卡、历史图表卡、开关/按钮卡。
-3. 用可视化编辑器创建 1 条自动化；先不要求学生写 YAML。
-4. 进阶组使用模板，把动态温度、时间或状态填入通知文本。[模板官方入门](https://www.home-assistant.io/docs/templating/)
-5. 进阶组使用 MQTT：理解主题（topic）、载荷（payload）、发布（publish）和订阅（subscribe），并查看 MQTT Explorer 或 HA 的 MQTT 调试界面。
+1. Add a device or demo entity through the interface, name the entity, and assign it to the “Classroom” area.
+2. Create a dashboard with at least a value card, history graph card, and switch/button card.
+3. Create one automation using the visual editor; students do not need to write YAML at first.
+4. Advanced groups can use templates to insert dynamic temperature, time, or state values into notification text.[Official template introduction](https://www.home-assistant.io/docs/templating/)
+5. Advanced groups can use MQTT to learn about topics, payloads, publishing, and subscribing, and inspect MQTT Explorer or HA’s MQTT debugging interface.
 
-Home Assistant 的 MQTT 集成可通过 Discovery 自动形成设备与实体，也支持手动/YAML 配置；这适合在传感器实验后引入“设备上报、平台订阅”的概念。[MQTT 官方文档](https://www.home-assistant.io/integrations/mqtt)
+The Home Assistant MQTT integration can automatically create devices and entities through Discovery, and also supports manual/YAML configuration. This is a good way to introduce “devices report; the platform subscribes” after sensor activities.[Official MQTT documentation](https://www.home-assistant.io/integrations/mqtt)
 
-### 2. 自有平台怎样让 Puppy 通过语音控制 HA 中的打印机灯
+### 2. How the Proprietary Platform Can Let Puppy Control an HA Printer Light by Voice
 
-这是自有平台应实现、也是本课程应优先演示的链路：
+This is the workflow the proprietary platform should implement and the course should prioritize demonstrating:
 
 ```mermaid
 sequenceDiagram
-  participant U as 学生/教师
+  participant U as Student/Teacher
   participant P as Puppy
-  participant V as 语音服务端
+  participant V as Voice server
   participant H as Home Assistant
-  participant L as 打印机灯
-  U->>P: “关闭打印机的灯”
-  P->>V: 音频与识别文本
-  V->>H: 调用 light.turn_off 或 switch.turn_off
-  H->>L: 关闭实体
-  L-->>H: 新状态 off
-  H-->>V: 执行结果
-  V-->>P: “已关闭打印机的灯”
-  P-->>U: 语音播报
+  participant L as Printer light
+  U->>P: “Turn off the printer light”
+  P->>V: Audio and recognized text
+  V->>H: Call light.turn_off or switch.turn_off
+  H->>L: Turn off entity
+  L-->>H: New state: off
+  H-->>V: Execution result
+  V-->>P: “The printer light is off”
+  P-->>U: Voice response
 ```
 
-推荐在自有平台实现 **HA REST 适配器**：以长期访问令牌访问 `GET /api/states` 和 `GET /api/services`，将白名单内的可控实体转成给 LLM 的工具；对“关闭打印机的灯”执行 `POST /api/services/light/turn_off` 或 `switch/turn_off`，并带上目标 `entity_id`。Home Assistant 官方 REST API 明确提供实体状态、服务清单和服务调用端点。[HA REST API](https://developers.home-assistant.io/docs/api/rest/)
+We recommend implementing an **HA REST adapter** in the proprietary platform. Use a long-lived access token to access `GET /api/states` and `GET /api/services`, then expose allowlisted controllable entities as tools to the LLM. To handle “turn off the printer light,” call `POST /api/services/light/turn_off` or `switch/turn_off` with the target `entity_id`. The official Home Assistant REST API provides endpoints for entity states, service listings, and service calls.[HA REST API](https://developers.home-assistant.io/docs/api/rest/)
 
-#### 把“打印机的灯”配置成能被准确控制的对象
+#### Configure “Printer Light” as an Object That Can Be Controlled Reliably
 
-1. 先在 HA 的“设置 → 设备与服务”中接入打印机灯对应设备；它必须是可控制实体，而不能只是只读传感器。
-2. 在 HA 中为该实体设置简短、唯一、口语化的友好名称：**打印机的灯**。例如实体 ID 可为 `light.printer_light` 或 `switch.printer_light`；语音识别优先看友好名称。
-3. 在 HA 开发者工具中手动执行一次对应服务，确认能关闭：`light.turn_off` 或 `switch.turn_off`，目标为该实体。
-4. 在**自有平台**的 HA 连接配置中保存 HA 地址与长期访问令牌，执行“连接/发现设备”。平台应只向 LLM 暴露白名单中的“打印机的灯”。
-5. 对 Puppy 说：**“关闭打印机的灯。”** 预期播报为执行成功，并在 HA 中看到状态从 `on` 变为 `off`。
+1. In HA, add the device corresponding to the printer light under **Settings → Devices & services**. It must be a controllable entity, not a read-only sensor.
+2. Give the entity a short, unique, natural-sounding friendly name in HA: **Printer Light**. For example, its entity ID could be `light.printer_light` or `switch.printer_light`; voice recognition should prioritize the friendly name.
+3. Manually call the relevant service once in HA Developer Tools to confirm that it turns off the entity: `light.turn_off` or `switch.turn_off`.
+4. In the HA connection settings of the **proprietary platform**, save the HA address and long-lived access token, then run “Connect/Discover devices.” The platform should expose only the allowlisted “Printer Light” to the LLM.
+5. Tell Puppy: **“Turn off the printer light.”** It should confirm success, and HA should show the state changing from `on` to `off`.
 
-> 若平台采用上述 REST 适配器，不需要在 HA 中额外安装 MCP Server 集成。若平台已经实现远程 MCP client，也可对接 HA 的 `/api/mcp`，但这是不同的实现路线，不能与 Puppy 固件的 MCP server 混为一谈。
+> If the platform uses the REST adapter described above, there is no need to install an MCP Server integration in HA. If the platform already implements a remote MCP client, it can also connect to HA’s `/api/mcp`, but that is a different implementation path and must not be confused with the MCP server in Puppy firmware.
 
-#### 课堂故障排查卡
+#### Classroom Troubleshooting Card
 
-| 现象 | 首先检查 |
+| Symptom | First checks |
 | --- | --- |
-| 平台没有“打印机的灯” | 实体是否已接入 HA、是否可控制；检查平台的实体发现与白名单 |
-| Puppy 听懂了但没有动作 | HA 地址是否被**自有平台后端**访问；长期访问令牌是否有效；查看平台/HA 日志 |
-| 关闭了错误的灯 | 友好名称重名或太笼统；改成“打印机的灯”“讲台灯”等唯一名称 |
-| 关灯成功但 Puppy 没播报 | 检查 Puppy 与自有平台的网络、会话状态和 TTS 回包 |
+| The platform cannot find “Printer Light” | Is the entity integrated with HA and controllable? Check entity discovery and the platform allowlist |
+| Puppy understands the request but does nothing | Can the **proprietary platform backend** reach the HA address? Is the long-lived access token valid? Check platform/HA logs |
+| The wrong light turns off | The friendly name may be duplicated or too vague; use a unique name such as “Printer Light” or “Teacher’s Desk Light” |
+| The light turns off, but Puppy gives no response | Check Puppy’s network, session state, and TTS response from the proprietary platform |
 
-### 3. 当前 RIG-Omni MCP 到底支持什么
+### 3. What Does the Current RIG-Omni MCP Support?
 
-固件将自己实现为一个 **MCP server**，所使用的协议版本在源码中声明为 `2024-11-05`。它接收 JSON-RPC 2.0 请求，支持：
-
-```text
-initialize  → 声明 capabilities.tools 与设备信息
-tools/list  → 取得工具清单（超出 8 KB 时用 nextCursor 分页）
-tools/call  → 以名称和 JSON 参数调用某项设备能力
-```
-
-工具定义含名称、说明和 JSON Schema 风格的输入参数；整数可设范围，必填参数会验证。工具回调会排到设备主任务执行，减少直接并发控制硬件的风险。实现位置为 [`main/mcp_server.cc`](../../../main/mcp_server.cc) 与 [`main/mcp_server.h`](../../../main/mcp_server.h)。这与 MCP 官方对工具的定义一致：工具可被模型发现和调用，且应提供名称、说明与输入模式；敏感调用应保留人工确认。[MCP Tools 规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
-
-本固件当前仅实现 **tools** 能力；没有实现 MCP 的 Resources、Prompts、授权协商等完整功能。因此课堂中应说“这是一个面向设备控制的轻量 MCP 服务端”，而非“完整 MCP 平台”。
-
-#### 通用 MCP 工具（不同板型按硬件条件出现）
-
-| 工具 | 作用 | 适合的教学点 |
-| --- | --- | --- |
-| `self.get_device_status` | 读取音频、屏幕、电池、网络等实时状态 | 传感器数据、先读后控 |
-| `self.audio_speaker.set_volume` | 设置音量 0–100 | 参数范围、可访问性 |
-| `self.screen.set_brightness` / `self.screen.set_theme` | 设置亮度/明暗主题 | 人机交互 |
-| `self.camera.preview` | 拍照并显示 | 图像采集 |
-| `self.camera.take_photo` | 拍照后提交问题进行识别/解释 | 计算机视觉与 AI 边界 |
-| `self.set_power_mode` / `self.power_off` | 性能、平衡、省电模式；进入深度睡眠 | 能耗与边缘设备 |
-| `self.set_language` | 切换 `zh-CN` / `en-US` | 多语言交互 |
-
-另有默认不展示给 AI 的“用户专用”维护工具：`self.get_system_info`、`self.reboot`、`self.set_aec`、`self.upgrade_firmware`，以及在硬件/编译条件满足时出现的屏幕截图、图片预览、资源下载地址设置等工具。它们带有 `audience: ["user"]` 标记，适合向学生说明“普通控制”和“系统管理”必须分权。
-
-#### 各机器人形态 MCP 工具
-
-| 板型 | 当前工具组 | 可做的课堂任务 |
-| --- | --- | --- |
-| RIG-Puppy | `self.dog.move`、`self.dog.calibrate`、`self.dog.set_motor_angle`、`self.dog.action_loop`；15 个预设动作（Wave、Sit、Reset 等）；`self.laser.control`、`self.ble.remote_control` | 速度、方向、时间与安全距离；“把一句自然语言拆成参数” |
-| RIG-Hover | `self.robot.head_angle`、`self.robot.move`、`self.robot.rotate`、`self.status.battery` | 平衡车移动、姿态、角度和电量 |
-| RIG-Arm | `self.arm.x/y/z/yaw/pitch/roll`、`self.arm.teach_*`、预设动作、`self.arm.node/shake` | 坐标、关节、示教再现和动作编排 |
-| RIG-Tars | `self.tars.set_personality`、`self.tars.forward`、`self.tars.turn`、`self.tars.calibrate`、`self.laser.control`、`self.ble.remote_control` | AI 人格参数、移动控制与安全规则 |
-| RIG-Bot | 由通用工具与该板型编译配置决定 | 先用 `tools/list` 实测后再设计活动 |
-
-> 安全提示：所有带实际运动、激光或固件升级的工具都应在教师演示或明确的安全边界内调用。学生任务优先选用状态读取、屏幕、音量、相机预览、低速度移动和模拟数据。
-
-### 4. MCP 的初中版解释
-
-把 MCP 比作“**AI 与工具之间的标准点单单**”：
+The firmware implements an **MCP server** and declares protocol version `2024-11-05` in the source. It accepts JSON-RPC 2.0 requests and supports:
 
 ```text
-学生说：请机器人向前走 10 厘米
-AI 判断：需要调用移动工具
-MCP 工具单：self.robot.move({ "distance": 10 })
-机器人执行：电机移动
-工具结果：成功 / 失败 / 状态数据
+initialize  → Declare capabilities.tools and device information
+tools/list  → Retrieve the tool list (uses nextCursor pagination when it exceeds 8 KB)
+tools/call  → Invoke a device capability by name with JSON arguments
 ```
 
-可用这一活动区分三个角色：
+Tool definitions include a name, description, and JSON Schema-style input parameters. Integer values can have ranges, and required parameters are validated. Tool callbacks are queued for execution on the device’s main task, reducing the risk of directly controlling hardware concurrently. Implementation: [`main/mcp_server.cc`](../../../main/mcp_server.cc) and [`main/mcp_server.h`](../../../main/mcp_server.h). This matches the MCP definition of tools: models can discover and invoke them, and they should provide names, descriptions, and input schemas; sensitive calls should retain human confirmation.[MCP Tools specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 
-- 人：提出目标、确认高风险操作、评价结果。
-- AI：理解自然语言、选择工具、组织参数；它不是直接“拧电机”。
-- 工具/设备：只按受约束的接口执行，返回可核验结果。
+This firmware currently implements only the **tools** capability; it does not implement the full MCP feature set, including Resources, Prompts, or authorization negotiation. In class, describe it as a “lightweight MCP server for device control,” not a “complete MCP platform.”
 
-这也自然引出 AI 安全：工具描述和外部输入不等于可信指令；高风险工具要有最小权限、参数范围、人工确认和操作日志。MCP 官方规范同样要求服务端验证输入、实行访问控制、限流并清理输出，客户端则应在敏感调用前展示和确认输入。[MCP 工具安全要求](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#security-considerations)
+#### General MCP Tools (Availability Depends on Board Hardware)
 
-## 二、推荐课程大纲（8 × 90 分钟）
+| Tool | Purpose | Suitable teaching topic |
+| --- | --- | --- |
+| `self.get_device_status` | Read live audio, screen, battery, network, and other status | Sensor data; read before controlling |
+| `self.audio_speaker.set_volume` | Set volume from 0 to 100 | Parameter ranges; accessibility |
+| `self.screen.set_brightness` / `self.screen.set_theme` | Set brightness or light/dark theme | Human-computer interaction |
+| `self.camera.preview` | Take and display a photo | Image capture |
+| `self.camera.take_photo` | Take a photo and submit a question for recognition/explanation | Computer vision and AI boundaries |
+| `self.set_power_mode` / `self.power_off` | Performance, balanced, or power-saving mode; enter deep sleep | Energy use and edge devices |
+| `self.set_language` | Switch between `zh-CN` and `en-US` | Multilingual interaction |
 
-### 总体学习目标
+There are also “user-only” maintenance tools that are hidden from AI by default: `self.get_system_info`, `self.reboot`, `self.set_aec`, `self.upgrade_firmware`, and, when hardware/build conditions allow, tools for screenshots, image previews, and setting resource download URLs. They carry the `audience: ["user"]` marker and can help explain to students why ordinary controls and system administration require separate permissions.
 
-学生完成课程后能够：
+#### MCP Tools by Robot Type
 
-1. 画出一个物联网系统的“感知—网络—平台—决策—执行—反馈”闭环。
-2. 在 Home Assistant 中辨认设备、实体、区域、仪表盘和自动化。
-3. 用触发器—条件—动作表达至少一条有意义的自动化规则。
-4. 解释 MCP 中“AI 选工具、工具按参数执行、结果返回”的流程。
-5. 为机器人/智能教室设计有安全边界、有测试证据的 AI 方案。
+| Board | Current tool groups | Possible classroom tasks |
+| --- | --- | --- |
+| RIG-Puppy | `self.dog.move`, `self.dog.calibrate`, `self.dog.set_motor_angle`, `self.dog.action_loop`; 15 preset actions (Wave, Sit, Reset, etc.); `self.laser.control`, `self.ble.remote_control` | Speed, direction, time, and safe distance; translating natural language into parameters |
+| RIG-Hover | `self.robot.head_angle`, `self.robot.move`, `self.robot.rotate`, `self.status.battery` | Balance-robot movement, posture, angles, and battery level |
+| RIG-Arm | `self.arm.x/y/z/yaw/pitch/roll`, `self.arm.teach_*`, preset actions, `self.arm.node/shake` | Coordinates, joints, teaching and replaying, and action sequencing |
+| RIG-Tars | `self.tars.set_personality`, `self.tars.forward`, `self.tars.turn`, `self.tars.calibrate`, `self.laser.control`, `self.ble.remote_control` | AI personality parameters, movement control, and safety rules |
+| RIG-Bot | Depends on the general tools and that board’s build configuration | Check the actual list with `tools/list` before designing activities |
 
-| 课次 | 主题与核心问题 | 学生活动与作品 | 教师准备 |
+> **Safety note:** Tools involving physical movement, lasers, or firmware upgrades should be used only in teacher demonstrations or within clearly defined safety boundaries. Prefer status reading, screen and volume controls, camera preview, low-speed movement, and simulated data for student tasks.
+
+### 4. Explaining MCP to Middle School Students
+
+Compare MCP to a **standard order form between AI and tools**:
+
+```text
+Student: Please move the robot forward 10 cm
+AI decides: A movement tool is needed
+MCP tool request: self.robot.move({ "distance": 10 })
+Robot acts: The motors move
+Tool result: Success / failure / status data
+```
+
+Use this activity to distinguish three roles:
+
+- Person: Sets the goal, confirms high-risk actions, and evaluates the result.
+- AI: Understands natural language, selects tools, and organizes parameters; it does not directly “turn the motor.”
+- Tool/device: Executes only through constrained interfaces and returns verifiable results.
+
+This naturally introduces AI safety: tool descriptions and external inputs are not automatically trusted instructions. High-risk tools need least privilege, parameter limits, human confirmation, and operation logs. The MCP specification likewise requires servers to validate inputs, enforce access controls, limit request rates, and sanitize outputs; clients should present and confirm inputs before sensitive calls.[MCP tool security requirements](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#security-considerations)
+
+## 2. Recommended Course Outline (8 × 90 Minutes)
+
+### Overall Learning Objectives
+
+By the end of the course, students will be able to:
+
+1. Draw the “sensing—network—platform—decision—action—feedback” loop of an IoT system.
+2. Identify devices, entities, areas, dashboards, and automations in Home Assistant.
+3. Express at least one meaningful automation rule using a trigger, condition, and action.
+4. Explain the MCP flow: “AI selects a tool, the tool runs with parameters, and the result is returned.”
+5. Design a safe, testable AI solution for a robot or smart classroom.
+
+| Lesson | Topic and key question | Student activity and output | Teacher preparation |
 | --- | --- | --- | --- |
-| 1 | 智能教室是怎样“感知—判断—行动”的？ | 观察教室设备，画系统闭环图；区分传感器/执行器/平台/AI | 图片或实物：温湿度、灯、风扇、机器人 |
-| 2 | Puppy 怎样说话控制 HA 设备？ | 将“打印机的灯”命名并验证；完成“关闭打印机的灯”语音测试 | 已接入 HA 的打印机灯、Puppy、自有平台 HA 适配器 |
-| 3 | 如何做一个有用而不扰民的自动化？ | 写自然语言规则，再在 HA 创建“触发—条件—动作”；完成测试表 | 演示灯/虚拟开关/传感器数据 |
-| 4 | MQTT 为什么像班级广播？ | 用主题卡片角色扮演发布/订阅；查看一条温度消息并解释 payload | MQTT Broker、HA MQTT 集成或模拟器 |
-| 5 | AI 怎样真正操作 Puppy？ | 体验 `tools/list`，把 3 句指令改写成工具名和参数；调用低风险工具 | Puppy、可访问 MCP 客户端 |
-| 6 | MCP 与 HA 各做什么？ | 对比“关闭打印机灯”和“让 Puppy 打招呼”两条工具链；完成路由卡 | 两张流程图、Puppy、HA 控制台 |
-| 7 | 机器人动作如何做到可控和安全？ | 用距离、角度、速度、时间完成“走到指定点/做问候动作”；填写风险卡 | 划定运行区、急停/断电方案 |
-| 8 | 项目展示与 AI 伦理 | 展示仪表盘、规则、工具卡与测试证据；互评“有用、安全、可解释” | 评分量规、展示计时器 |
+| 1 | How does a smart classroom “sense, decide, and act”? | Observe classroom devices and draw a system loop; distinguish sensors, actuators, platforms, and AI | Images or real examples: temperature/humidity sensor, light, fan, robot |
+| 2 | How can Puppy control an HA device by voice? | Name and verify “Printer Light”; complete a voice test to turn it off | Printer light integrated with HA, Puppy, and the proprietary platform’s HA adapter |
+| 3 | How can we make a useful, unobtrusive automation? | Write a rule in natural language, create a trigger-condition-action automation in HA, and complete a test sheet | Demo light/virtual switch/sensor data |
+| 4 | Why is MQTT like a classroom broadcast? | Role-play publishing/subscribing with topic cards; inspect a temperature message and explain its payload | MQTT broker, HA MQTT integration, or simulator |
+| 5 | How can AI actually operate Puppy? | Explore `tools/list`, translate three instructions into tool names and parameters, and invoke a low-risk tool | Puppy and an accessible MCP client |
+| 6 | What do MCP and HA each do? | Compare the “turn off printer light” and “make Puppy greet someone” tool chains; complete a routing card | Two flowcharts, Puppy, and HA dashboard |
+| 7 | How can robot actions be controlled safely? | Use distance, angle, speed, and time for “move to a point / perform a greeting”; complete a risk card | Marked operating area and emergency stop/power-off plan |
+| 8 | Project showcase and AI ethics | Present a dashboard, rules, tool card, and test evidence; peer-review for usefulness, safety, and explainability | Scoring rubric and presentation timer |
 
-每课可按 10 分钟情境引入、15 分钟概念与演示、45 分钟小组实践、15 分钟测试/分享、5 分钟退出卡组织。若只有 45 分钟，将每行拆成“概念演示”和“动手实践”两个课时。
+Each lesson can be organized as 10 minutes for a scenario introduction, 15 minutes for concepts and demonstration, 45 minutes for group practice, 15 minutes for testing/sharing, and a 5-minute exit ticket. If only 45 minutes are available, split each lesson into two sessions: “concept demonstration” and “hands-on practice.”
 
-## 三、贯穿项目：智能教室机器人助手
+## 3. Capstone Project: Smart Classroom Robot Assistant
 
-### 项目情境
+### Project Scenario
 
-教室在午后闷热、下课后设备可能未关闭、来访同学需要指引。请设计一个系统：看见教室状态、发出提示，并让机器人在得到人确认后完成迎宾或展示动作。
+The classroom gets stuffy in the afternoon, devices may be left on after class, and visiting students may need directions. Design a system that observes classroom conditions and gives prompts, then lets a robot greet visitors or demonstrate an action after receiving human confirmation.
 
-### 版本 A：不改固件即可完成（推荐）
+### Version A: No Firmware Changes Required (Recommended)
 
-1. Home Assistant 负责采集/展示教室环境，并创建“温度过高时提示”的自动化。
-2. 将“打印机的灯”接入 HA；由自有平台配置 HA 连接，并成功完成“关闭打印机的灯”。
-3. RIG-Omni 的 MCP 负责 Puppy 自身动作，如收到“下课展示”意图后调用 `self.dog.Wave`。
-4. 学生用流程图区分 HA 设备控制与 Puppy 本体 MCP 工具调用，并写清楚哪些步骤由人确认。
+1. Home Assistant collects/displays classroom conditions and runs an automation that prompts the teacher when the temperature is too high.
+2. Integrate “Printer Light” with HA, configure the HA connection through the proprietary platform, and successfully turn off the printer light.
+3. RIG-Omni MCP handles Puppy’s own actions, such as calling `self.dog.Wave` when it receives the intent “end-of-class demonstration.”
+4. Students use a flowchart to distinguish HA device control from Puppy’s own MCP tool calls and identify which steps require human confirmation.
 
-### 版本 B：挑战任务（MCP 扩展）
+### Version B: Challenge Task (MCP Extension)
 
 ```mermaid
 flowchart LR
-  U[学生语音] --> P[Puppy]
-  P --> V[语音服务端]
-  S[传感器 / MQTT 设备] --> HA[Home Assistant\n实体、仪表盘、自动化]
-  V -->|HA REST 服务调用| HA
+  U[Student voice] --> P[Puppy]
+  P --> V[Voice server]
+  S[Sensor / MQTT device] --> HA[Home Assistant\nEntities, dashboard, automations]
+  V -->|HA REST service call| HA
   V -->|MCP tools/call| R[RIG-Omni MCP Server]
-  R --> A[动作、屏幕、相机、语音]
-  A -->|结果| V
-  HA -->|状态/结果| V
+  R --> A[Actions, screen, camera, voice]
+  A -->|Result| V
+  HA -->|Status/result| V
   V --> P
 ```
 
-此项目不要求改 Puppy 固件：HA 设备操作由**自有平台后端**调用 HA REST API，Puppy 本体操作走固件 MCP。自有平台需要实现或确认 HA 适配器的实体白名单、令牌保管、超时、错误回传和审计日志；扩展为“自动控制 Puppy”时还应限制距离/速度并保留人工确认。当前仓库的 MQTT 是既有设备通信协议，**不能**直接把 RIG 当作 HA MQTT Discovery 设备使用。
+This project does not require changing Puppy’s firmware: the **proprietary platform backend** calls the HA REST API to control HA devices, while Puppy’s own actions use firmware MCP. The proprietary platform must implement or verify an entity allowlist, token storage, timeouts, error reporting, and audit logs for its HA adapter. If extending this to “automatic Puppy control,” also limit distance/speed and retain human confirmation. The MQTT in the current repository is an existing device communication protocol; **it does not** make RIG an HA MQTT Discovery device.
 
-建议的桥接映射（仅用于设计作业，不代表当前已实现）：
+Suggested bridge mapping (for design exercises only; does not imply current implementation):
 
-| 语音意图或 HA 事件 | HA / MCP 调用 | 必须的保护 |
+| Voice intent or HA event | HA / MCP call | Required safeguards |
 | --- | --- | --- |
-| “关闭打印机的灯” | `light.turn_off` / `switch.turn_off`（HA） | 名称唯一；先在 HA 手动验证 |
-| “请 Puppy 打招呼” | `self.dog.Wave` / `self.arm.node`（MCP） | 仅教师账号可用；运行区无人 |
-| 课堂开始 | `self.screen.set_brightness`（MCP） | 亮度范围 20–80 |
-| 电量低 | `self.get_device_status` 后通知（MCP） | 不自动移动；保留人工处理 |
+| “Turn off the printer light” | `light.turn_off` / `switch.turn_off` (HA) | Unique name; verify manually in HA first |
+| “Puppy, say hello” | `self.dog.Wave` / `self.arm.node` (MCP) | Teacher account only; clear the operating area |
+| Class begins | `self.screen.set_brightness` (MCP) | Brightness range 20–80 |
+| Low battery | Notify after `self.get_device_status` (MCP) | Do not move automatically; keep a person in the loop |
 
-## 四、课堂活动单（可直接打印）
+## 4. Classroom Worksheets (Ready to Print)
 
-### 活动 1：把一句话变成自动化
+### Activity 1: Turn a Sentence into an Automation
 
-自然语言：**“如果教室温度超过 28℃，而且正在上课，就在仪表盘提示老师开窗。”**
+Natural-language rule: **“If the classroom temperature is above 28°C and class is in session, show a dashboard reminder for the teacher to open a window.”**
 
-请填写：
+Fill in the following:
 
-| 部分 | 你的答案 |
+| Part | Your answer |
 | --- | --- |
-| 触发器：什么时候开始判断？ | 温度传感器状态变为 ______ |
-| 条件：什么情况下才执行？ | ______ |
-| 动作：系统做什么？ | ______ |
-| 可能的误报？ | ______ |
-| 如何测试？ | ______ |
+| Trigger: When should the system start checking? | Temperature sensor state changes to ______ |
+| Condition: When should it run? | ______ |
+| Action: What should the system do? | ______ |
+| Possible false alarm? | ______ |
+| How would you test it? | ______ |
 
-### 活动 2：把一句话变成 MCP 工具调用
+### Activity 2: Turn a Sentence into an MCP Tool Call
 
-自然语言：**“机器人，向前走 10 厘米，然后打招呼。”**
+Natural-language instruction: **“Robot, move forward 10 cm, then say hello.”**
 
-| 步骤 | 工具名 | 参数 | 预期结果 | 安全检查 |
+| Step | Tool name | Parameters | Expected result | Safety check |
 | --- | --- | --- | --- | --- |
-| 1 | ______ | ______ | ______ | 运行区是否清空？ |
-| 2 | ______ | ______ | ______ | 动作后是否停止？ |
+| 1 | ______ | ______ | ______ | Is the operating area clear? |
+| 2 | ______ | ______ | ______ | Does it stop after the action? |
 
-提醒：先使用 `tools/list` 查看实际板型可用工具；Puppy、Hover、Arm、Tars 的工具名并不相同。
+Reminder: First use `tools/list` to check the available tools for the actual board. Puppy, Hover, Arm, and Tars do not all use the same tool names.
 
-### 活动 3：AI 是否应该直接执行？
+### Activity 3: Should AI Execute This Directly?
 
-将下列任务标为“可自动执行 / 需要人确认 / 不允许”：
+Label each task “May run automatically / Requires human confirmation / Not allowed”:
 
-| 任务 | 判断 | 理由 |
+| Task | Decision | Reason |
 | --- | --- | --- |
-| 把屏幕亮度设为 60% |  |  |
-| 让机器人在走廊快速移动 |  |  |
-| 拍摄并识别同学的脸 |  |  |
-| 关闭设备电源 |  |  |
-| 打开激光装置 |  |  |
+| Set screen brightness to 60% |  |  |
+| Move the robot quickly in a hallway |  |  |
+| Photograph and identify a student’s face |  |  |
+| Turn off a device’s power |  |  |
+| Turn on a laser device |  |  |
 
-## 五、评价量规（100 分）
+## 5. Assessment Rubric (100 Points)
 
-| 维度 | 优秀 | 达标 | 待改进 | 分值 |
+| Dimension | Excellent | Meets expectations | Needs improvement | Points |
 | --- | --- | --- | --- | --- |
-| 物联网理解 | 系统闭环完整，数据流与控制流清楚 | 能说清主要设备与自动化 | 概念混淆 | 25 |
-| Home Assistant 作品 | 实体命名规范、仪表盘清晰、自动化经测试 | 完成基本仪表盘和 1 条规则 | 未能完成或无法解释 | 25 |
-| MCP/AI 设计 | 工具和参数匹配，能说明 AI 与工具边界 | 能完成一次正确调用 | 只给自然语言，没有参数意识 | 20 |
-| 安全、隐私与伦理 | 明确权限、确认、数据最小化与异常处理 | 能指出一项风险 | 忽略风险 | 20 |
-| 协作与表达 | 分工明确，有测试记录和复盘 | 能完成小组展示 | 无作品证据 | 10 |
+| IoT understanding | Complete system loop; data and control flows are clear | Can explain the main devices and automation | Concepts are confused | 25 |
+| Home Assistant project | Entities are named consistently; dashboard is clear; automation has been tested | Completes a basic dashboard and one rule | Incomplete or cannot explain the work | 25 |
+| MCP/AI design | Tools and parameters match; can explain the boundary between AI and tools | Completes one correct tool call | Provides only natural language, with no awareness of parameters | 20 |
+| Safety, privacy, and ethics | Clearly addresses permissions, confirmation, data minimization, and error handling | Identifies one risk | Ignores risks | 20 |
+| Collaboration and presentation | Clear division of work, test records, and reflection | Completes a group presentation | No evidence of work | 10 |
 
-## 六、设备、网络与安全清单
+## 6. Equipment, Network, and Safety Checklist
 
-### 最小可行配置
+### Minimum Setup
 
-- 1 台部署 Home Assistant 的电脑/小主机，或教师录屏加模拟数据。
-- 1 个温湿度/光照/人体感应设备；没有硬件时可用 HA Helper 或虚拟实体演示。
-- 1 台可安全运行的 RIG-Omni 机器人；课前确认板型、固件版本和 `tools/list` 结果。
-- 局域网、独立教学 Wi-Fi；不要把 MQTT Broker 或设备控制端口直接暴露到公网。
-- 运行区胶带边界、低速模式、教师持有断电/急停方式。
+- One computer or mini PC running Home Assistant, or a teacher recording with simulated data.
+- One temperature/humidity, light, or occupancy sensor; use an HA Helper or virtual entity if no hardware is available.
+- One RIG-Omni robot that can be operated safely; check its board, firmware version, and `tools/list` results before class.
+- A local network and dedicated teaching Wi-Fi; do not expose the MQTT broker or device-control ports directly to the public internet.
+- Tape to mark the operating area, a low-speed mode, and an emergency power-off/stop method controlled by the teacher.
 
-### 上课前 10 分钟检查
+### Checks 10 Minutes Before Class
 
-1. 查看 Home Assistant 仪表盘是否能读到至少一个实体状态。
-2. 在 HA 的自动化中用“手动运行”或模拟值测试一次，确认不会误触发真实高风险设备。
-3. 确认 RIG 的电量、地面、活动空间；让学生站在边界外。
-4. 执行 `tools/list`，以真实工具清单替换讲义中的板型示例。
-5. 禁止学生调用固件升级、重启、关机、激光、未审核的相机识别或高速移动工具。
+1. Check that the Home Assistant dashboard can read at least one entity state.
+2. Test an HA automation once using “Run” or simulated values; confirm it will not accidentally trigger a real high-risk device.
+3. Check the RIG battery, floor surface, and available space; have students stand outside the marked boundary.
+4. Run `tools/list` and replace the board examples in the handout with the actual tool list.
+5. Do not let students invoke firmware upgrades, reboots, shutdown, lasers, unreviewed camera recognition, or high-speed movement tools.
 
-### 隐私底线
+### Privacy Baselines
 
-- 不采集、不展示学生人脸、姓名、声音等可识别信息；相机活动只拍物品或教师提供的教具。
-- 若需要照片 AI 识别，先讲清“照片会发送到哪里、保存多久、谁能看到”，并取得学校允许。
-- 使用教学专用账户和最小权限；不把 Token、Wi-Fi 密码或设备地址写在投影或提交作品中。
+- Do not collect or display identifiable student information such as faces, names, or voices. Camera activities should capture only objects or teacher-provided materials.
+- If photo-based AI recognition is needed, explain where photos are sent, how long they are stored, and who can see them, and obtain school approval.
+- Use a dedicated teaching account with least privilege. Do not display or include tokens, Wi-Fi passwords, or device addresses in projected material or submitted work.
 
-## 七、官方技术文档与延伸阅读
+## 7. Official Technical Documentation and Further Reading
 
 ### Home Assistant
 
-- [Home Assistant 文档总入口](https://www.home-assistant.io/docs/)：安装、仪表盘、自动化、模板和配置。
-- [自动化基础](https://www.home-assistant.io/docs/automation/basics/)：触发器、条件、动作以及可视化编辑器。
-- [MQTT 集成](https://www.home-assistant.io/integrations/mqtt)：Broker、Discovery、状态与可用性主题。
-- [实体、设备与服务（开发者文档）](https://developers.home-assistant.io/docs/architecture/devices-and-services/)：解释设备能力如何映射为实体。
-- [实体命名与自定义](https://www.home-assistant.io/docs/configuration/customizing-devices/)：适合教师统一命名规范。
-- [REST API（开发者文档）](https://developers.home-assistant.io/docs/api/rest/)：自有平台发现实体、读取服务和执行 `turn_off` 的实现依据。
+- [Home Assistant documentation home](https://www.home-assistant.io/docs/): installation, dashboards, automations, templates, and configuration.
+- [Automation basics](https://www.home-assistant.io/docs/automation/basics/): triggers, conditions, actions, and the visual editor.
+- [MQTT integration](https://www.home-assistant.io/integrations/mqtt): broker, Discovery, state, and availability topics.
+- [Entities, devices, and services (developer documentation)](https://developers.home-assistant.io/docs/architecture/devices-and-services/): how device capabilities map to entities.
+- [Entity naming and customization](https://www.home-assistant.io/docs/configuration/customizing-devices/): useful for establishing consistent naming conventions in class.
+- [REST API (developer documentation)](https://developers.home-assistant.io/docs/api/rest/): basis for the proprietary platform to discover entities, read services, and call `turn_off`.
 
 ### Model Context Protocol
 
-- [MCP Tools 规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)：`tools/list`、`tools/call`、输入模式、结果与安全要求。
-- [MCP 规范总入口](https://modelcontextprotocol.io/specification/)：了解协议版本与其他能力。
+- [MCP Tools specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools): `tools/list`, `tools/call`, input schemas, results, and security requirements.
+- [MCP specification home](https://modelcontextprotocol.io/specification/): protocol versions and other capabilities.
 
-### 本仓库的对应源码
+### Relevant Source Code in This Repository
 
-- [`main/mcp_server.cc`](../../../main/mcp_server.cc)：MCP 请求解析、工具列表与调用。
-- [`main/mcp_server.h`](../../../main/mcp_server.h)：工具、参数与返回值的数据结构。
-- [`main/boards/puppy/puppy_board.cc`](../../../main/boards/puppy/puppy_board.cc)：Puppy 工具注册示例。
-- [`main/boards/hover/hover_board.cc`](../../../main/boards/hover/hover_board.cc)：Hover 移动/姿态/电量工具。
-- [`main/boards/arm/arm_board.cc`](../../../main/boards/arm/arm_board.cc)：机械臂运动与示教工具。
-- [`main/boards/tars/tars_board.cc`](../../../main/boards/tars/tars_board.cc)：Tars 人格与移动工具。
-- [`main/protocols/mqtt_protocol.cc`](../../../main/protocols/mqtt_protocol.cc) 与 [`main/protocols/websocket_protocol.cc`](../../../main/protocols/websocket_protocol.cc)：设备通信实现。
+- [`main/mcp_server.cc`](../../../main/mcp_server.cc): MCP request parsing, tool listing, and calls.
+- [`main/mcp_server.h`](../../../main/mcp_server.h): data structures for tools, parameters, and return values.
+- [`main/boards/puppy/puppy_board.cc`](../../../main/boards/puppy/puppy_board.cc): example of registering Puppy tools.
+- [`main/boards/hover/hover_board.cc`](../../../main/boards/hover/hover_board.cc): Hover movement, posture, and battery tools.
+- [`main/boards/arm/arm_board.cc`](../../../main/boards/arm/arm_board.cc): robotic-arm movement and teaching tools.
+- [`main/boards/tars/tars_board.cc`](../../../main/boards/tars/tars_board.cc): Tars personality and movement tools.
+- [`main/protocols/mqtt_protocol.cc`](../../../main/protocols/mqtt_protocol.cc) and [`main/protocols/websocket_protocol.cc`](../../../main/protocols/websocket_protocol.cc): device communication implementations.
 
-## 八、教师容易混淆的三个问题
+## 8. Three Questions Teachers Often Mix Up
 
-1. **“有 MQTT 就等于能接入 Home Assistant 吗？”** 不等于。MQTT 是传输协议；要成为 HA 可用设备，还需要符合 HA 的集成、实体或 MQTT Discovery 约定。当前 RIG 代码没有实现这层对接；但自有平台可以独立通过 HA REST API 控制已接入 HA 的设备。
-2. **“MCP 是 AI 模型本身吗？”** 不是。MCP 是 AI 与外部工具交换“能做什么、怎么调用、结果是什么”的协议；模型、客户端、服务器和真实设备是不同角色。
-3. **“AI 调用成功就说明系统安全了吗？”** 不说明。正确性还包括权限、参数上限、环境检查、超时、日志、隐私和人工确认。
+1. **“Does having MQTT mean it can connect to Home Assistant?”** No. MQTT is a transport protocol; an HA-usable device must also follow HA integration, entity, or MQTT Discovery conventions. The current RIG code does not implement this integration layer, but the proprietary platform can independently control devices already integrated with HA through the HA REST API.
+2. **“Is MCP the AI model itself?”** No. MCP is a protocol through which AI exchanges information with external tools: what they can do, how to call them, and what results they return. The model, client, server, and physical device are separate roles.
+3. **“Does a successful AI tool call mean the system is safe?”** No. Correctness also depends on permissions, parameter limits, environmental checks, timeouts, logs, privacy, and human confirmation.
+```

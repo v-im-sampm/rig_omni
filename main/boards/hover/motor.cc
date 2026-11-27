@@ -54,7 +54,10 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
             {
                 int16_t pos = 0;
                 if (em3_decode_state(frame, length_field, &pos, nullptr, nullptr)) {
-                    q_head = (1500.0f - pos) / 10.0f;
+                    const auto& tune = GetHoverTuning();
+                    const float dir = tune.head_invert ? 1.0f : -1.0f;
+                    const float scale = (tune.head_ticks_per_deg > 0.1f) ? tune.head_ticks_per_deg : 10.0f;
+                    q_head = dir * (static_cast<float>(pos) - tune.head_center_raw) / scale;
                 }
             }
             break;

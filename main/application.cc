@@ -5,6 +5,10 @@
 #include "audio_codec.h"
 #include "mqtt_protocol.h"
 #include "websocket_protocol.h"
+#if CONFIG_USE_WYOMING_PROTOCOL
+#include "wyoming_protocol.h"
+#include <esp_app_desc.h>
+#endif
 #include "assets/lang_config.h"
 #include "mcp_server.h"
 #include "assets.h"
@@ -350,14 +354,24 @@ void Application::HandleActivationDoneEvent() {
     has_server_time_ = ota_->HasServerTime();
 
     auto display = Board::GetInstance().GetDisplay();
-    std::string message = std::string(Lang::Strings::VERSION()) + ota_->GetCurrentVersion();
+#if CONFIG_USE_WYOMING_PROTOCOL
+    std::string version_str = esp_app_get_description()->version;
+#else
+    std::string version_str = ota_->GetCurrentVersion();
+#endif
+    std::string message = std::string(Lang::Strings::VERSION()) + version_str;
     display->ShowNotification(message.c_str());
     display->SetChatMessage("system", "");
 
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
+#if CONFIG_HOVER_ENABLE_ESPNOW
+    // Keep Wi-Fi radio awake so ESP-NOW pairing & 20 Hz control frames are never missed
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+#else
     board.SetPowerSaveLevel(GetUserPowerSaveLevel());
+#endif
     board.OnInitializationComplete();  // 通知板级初始化完成
 
     Schedule([this]() {
@@ -373,8 +387,14 @@ void Application::ActivationTask() {
     // Check for new assets version
     CheckAssetsVersion();
 
+#if CONFIG_USE_WYOMING_PROTOCOL
+    // Local Home Assistant Wyoming mode: bypass cloud OTA & activation server
+    ota_->MarkCurrentVersionValid();
+    ESP_LOGW(TAG, "Wyoming Satellite mode active: skipping cloud OTA/activation");
+#else
     // Check for new firmware version
     CheckNewVersion();
+#endif
 
     // Initialize the protocol
     InitializeProtocol();
@@ -529,6 +549,9 @@ void Application::InitializeProtocol() {
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL());
 
+#if CONFIG_USE_WYOMING_PROTOCOL
+    protocol_ = std::make_unique<WyomingProtocol>();
+#else
     if (ota_->HasMqttConfig()) {
         protocol_ = std::make_unique<MqttProtocol>();
     } else if (ota_->HasWebsocketConfig()) {
@@ -537,6 +560,8 @@ void Application::InitializeProtocol() {
         ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
         protocol_ = std::make_unique<MqttProtocol>();
     }
+#endif
+    audio_service_.SetRawPcmMode(protocol_->UsesRawPcm());
 
     protocol_->OnConnected([this]() {
         DismissAlert();
@@ -587,11 +612,20 @@ void Application::InitializeProtocol() {
                         if (GetAecMode() == kAecOff) {
                             audio_service_.PlaySound(BOARD_SOUND(OVER, OVER));
                         }
+#if CONFIG_USE_WYOMING_PROTOCOL
+                        auto* wy = WyomingProtocol::GetActiveInstance();
+                        if (wy && wy->GetWakeMode() == WyomingProtocol::WakeMode::kHaWakeWord) {
+                            SetDeviceState(kDeviceStateListening);
+                        } else {
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+#else
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
+#endif
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -807,7 +841,9 @@ void Application::HandleWakeWordDetectedEvent() {
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
-        audio_service_.EncodeWakeWord();
+        if (!protocol_->UsesRawPcm()) {
+            audio_service_.EncodeWakeWord();
+        }
         auto wake_word = audio_service_.GetLastWakeWord();
 
         if (!protocol_->IsAudioChannelOpened()) {
@@ -857,6 +893,12 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+    if (protocol_->UsesRawPcm()) {
+        protocol_->SendWakeWordDetected(wake_word);
+        play_popup_on_listening_ = true;
+        SetListeningMode(GetDefaultListeningMode());
+        return;
+    }
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
@@ -951,7 +993,9 @@ void Application::HandleStateChangedEvent() {
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
-            audio_service_.ResetDecoder();
+            if (!(protocol_ && protocol_->UsesRawPcm())) {
+                audio_service_.ResetDecoder();
+            }
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);

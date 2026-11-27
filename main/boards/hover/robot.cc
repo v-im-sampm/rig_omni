@@ -1,4 +1,5 @@
 #include "robot.h"
+#include "em3.h"
 #include "lulu_ble.h"
 #include "imu.h"
 #include <math.h>
@@ -12,83 +13,353 @@
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <nvs.h>
+#include <nvs_flash.h>
 #include "robot_action.h"
 #include "application.h"
 #include "board.h"
 #include "display.h"
 
-float ctrl_vx = 0.0;
-float stable_vx = 0.0;
-float vx = 0.0;
-float vyaw = 0.0;
+#define ROBOT_TAG "ROBOT"
 
-float q_head=0.0;
-float target_head_pos = 0.0;
+static constexpr uint32_t kTuningMagic = 0x48565432;  // "HVT2"
+static constexpr uint16_t kTuningVersion = 1;
+static constexpr const char* kTuningNvsNs = "hover_tune";
+static constexpr const char* kTuningNvsKey = "cfg";
+static constexpr int64_t kDriveTimeoutUs = 400LL * 1000;  // 400ms deadman timeout
 
-float tor1 = 0.0;
-float tor2 = 0.0;
+float ctrl_vx = 0.0f;
+float stable_vx = 0.0f;
+float vx = 0.0f;
+float vyaw = 0.0f;
 
-PID pid_pos = {0,  0, 0.0,   0.000,0,	0,	0,  0,	0,	1000,	100,	 0.0001,	0,	1000,	0,	1000,	0,	1000};
-PID pid_vel  = {0,  0, 0.0,   0.000,0,	0,	0,  0,	0,	100,	100,	 0.01,	0,	100,	0,	100,	0,	100};
-PID pid_pit = {0,  0, 6.0,    0,    0.0, 0,	0,  0,	0,	1000,	0,	0.01,	0,	1000,	0,	1000,	0,	100};
+float q_head = 0.0f;
+float target_head_pos = 0.0f;
+float filtered_head_pos = 0.0f;
+float active_pitch_ref = 0.0f;
+float active_balance_u = 0.0f;
 
-float dq_u = 0.0;
-float kd_pit = 0.7;
-float dq_u_max = 60.0;
+float tor1 = 0.0f;
+float tor2 = 0.0f;
+
+PID pid_pos = {0, 0, 60.0f, 0.0f, 0.0f, 0, 0, 0, 0, 1000, 100, 0.0001f, 0, 1000, 0, 1000, 0, 1000};
+PID pid_vel = {0, 0, 0.15f, 0.01f, 0.0f, 0, 0, 0, 0, 100, 100, 0.01f, 0, 100, 0, 100, 0, 100};
+PID pid_pit = {0, 0, 21.0f, 0.0f, 0.0f, 0, 0, 0, 0, 1000, 0, 0.01f, 0, 1000, 0, 1000, 0, 1000};
+
+float dq_u = 0.0f;
+float kd_pit = 2.3f;
+float dq_u_max = 60.0f;
 
 int last11Pos = 512;
 int last21Pos = 512;
-float wheel1_vel = 0.0;
-float wheel2_vel = 0.0;
-float wheek_vx = 0.0;
-float wheel1_x = 0.0;
-float wheel2_x = 0.0;
-float wheel_x = 0.0;
+float wheel1_vel = 0.0f;
+float wheel2_vel = 0.0f;
+float wheek_vx = 0.0f;
+float wheel1_x = 0.0f;
+float wheel2_x = 0.0f;
+float wheel_x = 0.0f;
 
-float imu_zero = 0.0;
-int stable_flag= 0;
-float stable_pos = 0.0;
+float imu_zero = -2.0f;
+int stable_flag = 0;
+float stable_pos = 0.0f;
 long stable_time = 0;
-float stable_yaw = 0.0;
-float yaw_u = 0.0;
-float k_yaw = 4.0; //3.0
-float yaw_ctrl_time = 0.0;
+float stable_yaw = 0.0f;
+float yaw_u = 0.0f;
+float k_yaw = 4.0f;
+float yaw_ctrl_time = 0.0f;
 
 int rx_index = 0;
 
-float lqr_k[4] = {0.0, 0.0, 0.0, 0.0};
+float lqr_k[4] = {1300.0f, 5.0f, 25.0f, 0.4f};
 int robot_state = 0;
-int control_mode = 0;  // 0=小车  1=云台
+int control_mode = 0;  // 0=Car (Balance), 1=Gimbal
 float gimbal_pitch_target = 0.0f;
 float gimbal_kp = 36.0f;
 float gimbal_kd = 3.6f;
 float gimbal_ff = -150.0f;
 static bool gimbal_pitch_latched = false;
 
-float lp_vel = 0.7;
-
+float lp_vel = 0.7f;
 uint8_t isIMUInit = 0;
 
-void InitializeController(){
-    pid_pos.fpKp = 60.0;
-    pid_pos.fpKi = 0.0;
-    pid_pos.fpKd = 0.0;
+static HoverTuningConfig g_tuning = {};
+static volatile bool g_estop = false;
+static volatile bool g_head_sweep = false;
+static int64_t g_head_sweep_start_us = 0;
+static uint8_t g_last_head_torque = 1;
 
-    pid_vel.fpKp = 0.15;
-    pid_vel.fpKi = 0.01;
-    pid_vel.fpKd = 0.0;
+// Multi-source drive arbitration (Web UI & ESP-NOW)
+struct DriveSlot {
+    float vx = 0.0f;
+    float vyaw = 0.0f;
+    int64_t updated_us = 0;
+    bool active = false;
+};
+static DriveSlot g_drive_slots[2];
+static float g_smoothed_vx = 0.0f;
+static float g_smoothed_vyaw = 0.0f;
+static bool g_was_driving = false;
+static int64_t g_last_ctrl_us = 0;
 
-    pid_pit.fpKp = 21.0;
-    pid_pit.fpKi = 0.0;
-    pid_pit.fpKd = 0.0;
+// Simple cascaded PID calculation (used if user switches balance_algo to PID)
+static void CalcPid(PID* p) {
+    p->fpE = p->fpDes - p->fpFB;
+    if (fabsf(p->fpE) < p->fpEMin) {
+        p->fpE = 0.0f;
+    }
+    p->fpUp = Clip(p->fpKp * p->fpE, -p->fpPMax, p->fpPMax);
+    p->fpSumE += p->fpE;
+    p->fpUi = Clip(p->fpKi * p->fpSumE, -p->fpIMax, p->fpIMax);
+    p->fpUd = Clip(p->fpKd * (p->fpE - p->fpPreE), -p->fpDMax, p->fpDMax);
+    p->fpPreE = p->fpE;
+    p->fpU = Clip(p->fpUp + p->fpUi + p->fpUd, -p->fpUMax, p->fpUMax);
+}
 
-    kd_pit = 2.3;
-    imu_zero = -2.0;
+void HoverTuningLoadDefaults(HoverTuningConfig& cfg) {
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.magic = kTuningMagic;
+    cfg.version = kTuningVersion;
 
-    lqr_k[0] = 1300.0f;
-    lqr_k[1] = 5.0f;
-    lqr_k[2] = 25.0f;
-    lqr_k[3] = 0.4f;
+    cfg.balance_algo = 0;  // LQR
+    cfg.pos_hold_enable = 1;
+    cfg.head_invert = 0;
+    cfg.head_torque_enable = 1;
+
+    cfg.lqr_k[0] = 1300.0f;
+    cfg.lqr_k[1] = 5.0f;
+    cfg.lqr_k[2] = 25.0f;
+    cfg.lqr_k[3] = 0.4f;
+
+    cfg.pid_pos_kp = 60.0f;
+    cfg.pid_pos_ki = 0.0f;
+    cfg.pid_pos_kd = 0.0f;
+    cfg.pid_vel_kp = 0.15f;
+    cfg.pid_vel_ki = 0.01f;
+    cfg.pid_vel_kd = 0.0f;
+    cfg.pid_pit_kp = 21.0f;
+    cfg.pid_pit_kd = 2.3f;
+    cfg.dq_u_max = 60.0f;
+
+    cfg.imu_zero = -2.0f;
+    cfg.head_pitch_comp_cos = 1.0f;
+    cfg.head_pitch_comp_sin = 0.0f;
+    cfg.deadzone_thresh = 20.0f;
+    cfg.deadzone_boost = 10.0f;
+    cfg.max_balance_torque = 1000.0f;
+    cfg.lp_vel = 0.7f;
+    cfg.pos_hold_max_err = 0.5f;
+
+    cfg.k_yaw = 4.0f;
+    cfg.max_yaw_torque = 80.0f;
+    cfg.yaw_hold_timeout_ms = 3000.0f;
+    cfg.max_drive_vx = 80.0f;
+    cfg.max_drive_vyaw = 120.0f;
+    cfg.drive_smooth_alpha = 0.25f;
+
+    cfg.fall_pitch_deg = 60.0f;
+    cfg.fall_roll_deg = 40.0f;
+    cfg.stand_pitch_deg = 7.0f;
+    cfg.stand_roll_deg = 7.0f;
+    cfg.fall_hold_ms = 500.0f;
+    cfg.stand_hold_ms = 1500.0f;
+    cfg.pickup_vel_limit = 350.0f;
+
+    cfg.gimbal_kp = 36.0f;
+    cfg.gimbal_kd = 3.6f;
+    cfg.gimbal_ff = -150.0f;
+    cfg.gimbal_max_torque = 500.0f;
+    cfg.gimbal_detent_kp = 1.5f;
+    cfg.gimbal_detent_max_torque = 80.0f;
+
+    cfg.head_center_raw = 1500.0f;
+    cfg.head_ticks_per_deg = 10.0f;
+    cfg.head_speed = 1300;
+    cfg.head_min_deg = -75.0f;
+    cfg.head_max_deg = 75.0f;
+    cfg.head_smooth_alpha = 0.35f;
+    cfg.head_max_dps = 360.0f;
+    cfg.head_turn_look_gain = 0.0f;
+}
+
+HoverTuningConfig& GetHoverTuning() {
+    return g_tuning;
+}
+
+void HoverTuningApply(const HoverTuningConfig& cfg) {
+    g_tuning = cfg;
+    g_tuning.magic = kTuningMagic;
+    g_tuning.version = kTuningVersion;
+
+    // Clamp critical safety bounds
+    g_tuning.lp_vel = Clip(g_tuning.lp_vel, 0.0f, 0.98f);
+    g_tuning.drive_smooth_alpha = Clip(g_tuning.drive_smooth_alpha, 0.02f, 1.0f);
+    g_tuning.max_balance_torque = Clip(g_tuning.max_balance_torque, 50.0f, 1200.0f);
+    g_tuning.max_yaw_torque = Clip(g_tuning.max_yaw_torque, 10.0f, 400.0f);
+    g_tuning.gimbal_max_torque = Clip(g_tuning.gimbal_max_torque, 50.0f, 800.0f);
+    g_tuning.head_center_raw = Clip(g_tuning.head_center_raw, 1000.0f, 2000.0f);
+    g_tuning.head_ticks_per_deg = Clip(g_tuning.head_ticks_per_deg, 2.0f, 25.0f);
+    if (g_tuning.head_speed < 50) g_tuning.head_speed = 50;
+    if (g_tuning.head_speed > 3500) g_tuning.head_speed = 3500;
+    g_tuning.head_min_deg = Clip(g_tuning.head_min_deg, -120.0f, 0.0f);
+    g_tuning.head_max_deg = Clip(g_tuning.head_max_deg, 0.0f, 120.0f);
+    g_tuning.head_smooth_alpha = Clip(g_tuning.head_smooth_alpha, 0.02f, 1.0f);
+    g_tuning.head_max_dps = Clip(g_tuning.head_max_dps, 10.0f, 2000.0f);
+    g_tuning.head_turn_look_gain = Clip(g_tuning.head_turn_look_gain, -1.5f, 1.5f);
+
+    // Mirror into legacy global variables for full compatibility
+    lqr_k[0] = g_tuning.lqr_k[0];
+    lqr_k[1] = g_tuning.lqr_k[1];
+    lqr_k[2] = g_tuning.lqr_k[2];
+    lqr_k[3] = g_tuning.lqr_k[3];
+
+    pid_pos.fpKp = g_tuning.pid_pos_kp;
+    pid_pos.fpKi = g_tuning.pid_pos_ki;
+    pid_pos.fpKd = g_tuning.pid_pos_kd;
+    pid_vel.fpKp = g_tuning.pid_vel_kp;
+    pid_vel.fpKi = g_tuning.pid_vel_ki;
+    pid_vel.fpKd = g_tuning.pid_vel_kd;
+    pid_pit.fpKp = g_tuning.pid_pit_kp;
+    pid_pit.fpUMax = g_tuning.max_balance_torque;
+    kd_pit = g_tuning.pid_pit_kd;
+    dq_u_max = g_tuning.dq_u_max;
+
+    imu_zero = g_tuning.imu_zero;
+    lp_vel = g_tuning.lp_vel;
+    k_yaw = g_tuning.k_yaw;
+    gimbal_kp = g_tuning.gimbal_kp;
+    gimbal_kd = g_tuning.gimbal_kd;
+    gimbal_ff = g_tuning.gimbal_ff;
+}
+
+bool HoverTuningSaveToNvs() {
+    // Sync any direct edits to legacy globals back into g_tuning before saving
+    g_tuning.lqr_k[0] = lqr_k[0];
+    g_tuning.lqr_k[1] = lqr_k[1];
+    g_tuning.lqr_k[2] = lqr_k[2];
+    g_tuning.lqr_k[3] = lqr_k[3];
+    g_tuning.pid_pos_kp = pid_pos.fpKp;
+    g_tuning.pid_pos_kd = pid_pos.fpKd;
+    g_tuning.pid_vel_kp = pid_vel.fpKp;
+    g_tuning.pid_vel_ki = pid_vel.fpKi;
+    g_tuning.pid_pit_kp = pid_pit.fpKp;
+    g_tuning.pid_pit_kd = kd_pit;
+    g_tuning.imu_zero = imu_zero;
+    g_tuning.k_yaw = k_yaw;
+    g_tuning.lp_vel = lp_vel;
+    g_tuning.gimbal_kp = gimbal_kp;
+    g_tuning.gimbal_kd = gimbal_kd;
+    g_tuning.gimbal_ff = gimbal_ff;
+
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(kTuningNvsNs, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGE(ROBOT_TAG, "Failed to open NVS '%s': %s", kTuningNvsNs, esp_err_to_name(err));
+        return false;
+    }
+    err = nvs_set_blob(h, kTuningNvsKey, &g_tuning, sizeof(g_tuning));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGW(ROBOT_TAG, "Saved Hover tuning config to NVS");
+        return true;
+    }
+    ESP_LOGE(ROBOT_TAG, "Failed to save Hover tuning config: %s", esp_err_to_name(err));
+    return false;
+}
+
+bool HoverTuningLoadFromNvs() {
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(kTuningNvsNs, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return false;
+    }
+    HoverTuningConfig loaded = {};
+    size_t sz = sizeof(loaded);
+    err = nvs_get_blob(h, kTuningNvsKey, &loaded, &sz);
+    nvs_close(h);
+
+    if (err == ESP_OK && sz == sizeof(loaded) &&
+        loaded.magic == kTuningMagic && loaded.version == kTuningVersion) {
+        HoverTuningApply(loaded);
+        ESP_LOGW(ROBOT_TAG, "Loaded Hover tuning config from NVS (imu_zero=%.2f, LQR=[%.1f,%.2f,%.1f,%.2f])",
+                 g_tuning.imu_zero, g_tuning.lqr_k[0], g_tuning.lqr_k[1], g_tuning.lqr_k[2], g_tuning.lqr_k[3]);
+        return true;
+    }
+    return false;
+}
+
+void HoverTuningResetDefaults(bool save_to_nvs) {
+    HoverTuningConfig def;
+    HoverTuningLoadDefaults(def);
+    HoverTuningApply(def);
+    if (save_to_nvs) {
+        HoverTuningSaveToNvs();
+    }
+}
+
+void HoverSetEStop(bool estop) {
+    g_estop = estop;
+    if (estop) {
+        robot_state = 0;
+        vx = 0.0f;
+        vyaw = 0.0f;
+        g_smoothed_vx = 0.0f;
+        g_smoothed_vyaw = 0.0f;
+        tor1 = 0.0f;
+        tor2 = 0.0f;
+        g_head_sweep = false;
+        ESP_LOGW(ROBOT_TAG, "EMERGENCY STOP ACTIVATED");
+    } else {
+        ESP_LOGW(ROBOT_TAG, "Emergency stop cleared");
+    }
+}
+
+bool HoverIsEStop() {
+    return g_estop;
+}
+
+void HoverCapturePitchZero() {
+    float new_zero = Clip(pitch, -15.0f, 15.0f);
+    imu_zero = new_zero;
+    g_tuning.imu_zero = new_zero;
+    ESP_LOGW(ROBOT_TAG, "Captured pitch zero: %.2f deg", new_zero);
+}
+
+void HoverSetDriveCommand(int source, float cmd_vx, float cmd_vyaw) {
+    if (source < 0 || source >= 2) return;
+    g_drive_slots[source].vx = Clip(cmd_vx, -g_tuning.max_drive_vx, g_tuning.max_drive_vx);
+    g_drive_slots[source].vyaw = Clip(cmd_vyaw, -g_tuning.max_drive_vyaw, g_tuning.max_drive_vyaw);
+    g_drive_slots[source].updated_us = esp_timer_get_time();
+    g_drive_slots[source].active = true;
+}
+
+void HoverClearDriveCommand(int source) {
+    if (source < 0 || source >= 2) return;
+    g_drive_slots[source].vx = 0.0f;
+    g_drive_slots[source].vyaw = 0.0f;
+    g_drive_slots[source].active = false;
+}
+
+void HoverSetHeadSweep(bool enable) {
+    g_head_sweep = enable;
+    if (enable) {
+        g_head_sweep_start_us = esp_timer_get_time();
+    }
+}
+
+bool HoverIsHeadSweepActive() {
+    return g_head_sweep;
+}
+
+void InitializeController() {
+    HoverTuningConfig def;
+    HoverTuningLoadDefaults(def);
+    HoverTuningApply(def);
+    // Override defaults with saved NVS parameters if present
+    HoverTuningLoadFromNvs();
+    g_last_ctrl_us = esp_timer_get_time();
 }
 
 void SetControlMode(int mode) {
@@ -96,10 +367,10 @@ void SetControlMode(int mode) {
     gimbal_pitch_latched = false;
     if (control_mode == 1) {
         gimbal_pitch_target = Clip(pitch, -45.0f, 45.0f);
-        ESP_LOGW("ROBOT", "mode=gimbal, pitch_target=%.1f", gimbal_pitch_target);
+        ESP_LOGW(ROBOT_TAG, "mode=gimbal, pitch_target=%.1f", gimbal_pitch_target);
     } else {
         robot_state = 0;  // 回小车先倒地，避免突然平衡冲出
-        ESP_LOGW("ROBOT", "mode=car");
+        ESP_LOGW(ROBOT_TAG, "mode=car");
     }
 }
 
@@ -112,45 +383,100 @@ bool SetGimbalPitch(float angle, bool relative) {
     float next = relative ? (gimbal_pitch_target + cmd) : cmd;
     gimbal_pitch_target = Clip(next, -45.0f, 45.0f);
     gimbal_pitch_latched = true;
-    ESP_LOGW("ROBOT", "gimbal pitch=%.1f", gimbal_pitch_target);
+    ESP_LOGW(ROBOT_TAG, "gimbal pitch=%.1f", gimbal_pitch_target);
     return true;
 }
 
-void update_state(){
-    wheel_x = (wheel1_x+wheel2_x)/2.0/1024.0*3.1415*0.06;
-    wheek_vx = (wheel1_vel + wheel2_vel)/ 2.0;
-    if(fabsf(pitch) > 15.0f){
-        stable_time = esp_timer_get_time()/1000.0;
+static void update_drive_inputs(float dt_sec, int64_t now_us) {
+    // Priority: active ESP-NOW overrides Web UI; deadman clears stale sources
+    float req_vx = 0.0f;
+    float req_vyaw = 0.0f;
+    bool any_remote = false;
+
+    for (int src = HOVER_DRIVE_SRC_ESPNOW; src >= HOVER_DRIVE_SRC_WEB; --src) {
+        if (g_drive_slots[src].active) {
+            if (now_us - g_drive_slots[src].updated_us > kDriveTimeoutUs) {
+                g_drive_slots[src].active = false;
+                g_drive_slots[src].vx = 0.0f;
+                g_drive_slots[src].vyaw = 0.0f;
+            } else {
+                req_vx = g_drive_slots[src].vx;
+                req_vyaw = g_drive_slots[src].vyaw;
+                any_remote = true;
+                break;
+            }
+        }
     }
-    if((esp_timer_get_time()/1000.0-stable_time>1000)&&stable_flag == 0){
+
+    if (any_remote) {
+        vx = req_vx;
+        vyaw = req_vyaw;
+    } else if (g_was_driving) {
+        vx = 0.0f;
+        vyaw = 0.0f;
+    }
+
+    const float alpha = Clip(g_tuning.drive_smooth_alpha, 0.02f, 1.0f);
+    g_smoothed_vx += alpha * (vx - g_smoothed_vx);
+    g_smoothed_vyaw += alpha * (vyaw - g_smoothed_vyaw);
+
+    if (fabsf(g_smoothed_vx) < 0.05f && fabsf(vx) < 0.05f) {
+        g_smoothed_vx = 0.0f;
+    }
+    if (fabsf(g_smoothed_vyaw) < 0.05f && fabsf(vyaw) < 0.05f) {
+        g_smoothed_vyaw = 0.0f;
+    }
+
+    const bool driving_now = (fabsf(g_smoothed_vx) > 0.2f || fabsf(g_smoothed_vyaw) > 0.5f);
+    if (fabsf(g_smoothed_vx) > 0.2f) {
+        // Track position while driving so position-hold does not fight forward/reverse velocity
+        stable_pos = wheel_x;
+    } else if (g_was_driving && !driving_now) {
+        // Latch current wheel position cleanly when releasing sticks
+        stable_pos = wheel_x;
+    }
+
+    if (fabsf(g_smoothed_vyaw) > 0.5f) {
+        stable_yaw += g_smoothed_vyaw * dt_sec;
+        yaw_ctrl_time = static_cast<float>(now_us / 1000.0);
+    }
+
+    g_was_driving = driving_now || any_remote;
+}
+
+void update_state() {
+    wheel_x = (wheel1_x + wheel2_x) / 2.0f / 1024.0f * 3.1415f * 0.06f;
+    wheek_vx = (wheel1_vel + wheel2_vel) / 2.0f;
+    const int64_t now_us = esp_timer_get_time();
+    const double now_ms = now_us / 1000.0;
+
+    if (fabsf(pitch) > 15.0f) {
+        stable_time = static_cast<long>(now_ms);
+    }
+    if ((now_ms - stable_time > 1000.0) && stable_flag == 0) {
         stable_flag = 1;
     }
 
-    if(stable_flag == 0){
+    if (stable_flag == 0 || !g_tuning.pos_hold_enable) {
         stable_pos = wheel_x;
-
     }
-    if((fabsf(stable_pos - wheel_x) > 0.5f || fabsf(pitch) > 30.0f) && stable_flag){
+    if ((fabsf(stable_pos - wheel_x) > g_tuning.pos_hold_max_err || fabsf(pitch) > 30.0f) && stable_flag) {
         stable_flag = 0;
     }
 
-    if(esp_timer_get_time()/1000.0-yaw_ctrl_time>3000){
+    if (now_ms - yaw_ctrl_time > g_tuning.yaw_hold_timeout_ms) {
         stable_yaw = yaw - q_head;
     }
 
-    // 姿态超出安全范围持续 → 摔倒；持续直立 → 恢复（累计时间，避免每周期刷新计时）
-    static const int64_t kFallHoldUs = 500LL * 1000;
-    static const int64_t kStandHoldUs = 1500LL * 1000;
-    const bool fallen_pose = (fabsf(pitch) >= 60.0f || fabsf(roll) >= 40.0f);
-    const bool upright_pose = (fabsf(pitch) < 7.0f && fabsf(roll) < 7.0f);
+    const int64_t fall_hold_us = static_cast<int64_t>(g_tuning.fall_hold_ms * 1000.0f);
+    const int64_t stand_hold_us = static_cast<int64_t>(g_tuning.stand_hold_ms * 1000.0f);
+    const bool fallen_pose = (fabsf(pitch) >= g_tuning.fall_pitch_deg || fabsf(roll) >= g_tuning.fall_roll_deg);
+    const bool upright_pose = (fabsf(pitch) < g_tuning.stand_pitch_deg && fabsf(roll) < g_tuning.stand_roll_deg);
     static int64_t fall_since_us = 0;
     static int64_t upright_since_us = 0;
     static int64_t pick_up_count = 0;
-    const int64_t now_us = esp_timer_get_time();
 
-    // 开机默认倒地：IMU 校准完成前 pitch/roll 保持 0，不能据此进入平衡，
-    // 否则倾斜开机校准一结束就会按大误差猛推轮子。
-    if (!isIMUInit) {
+    if (!isIMUInit || g_estop) {
         robot_state = 0;
         fall_since_us = 0;
         upright_since_us = 0;
@@ -159,7 +485,7 @@ void update_state(){
             fall_since_us = now_us;
         }
         upright_since_us = 0;
-        if (now_us - fall_since_us >= kFallHoldUs) {
+        if (now_us - fall_since_us >= fall_hold_us) {
             robot_state = 0;
         }
     } else {
@@ -169,7 +495,7 @@ void update_state(){
             if (upright_since_us == 0) {
                 upright_since_us = now_us;
             }
-            if (now_us - upright_since_us >= kStandHoldUs) {
+            if (now_us - upright_since_us >= stand_hold_us) {
                 robot_state = 1;
             }
         } else {
@@ -177,38 +503,47 @@ void update_state(){
         }
     }
 
-    if(fabsf(wheel1_vel) > 350.0f||fabsf(wheel2_vel) > 350.0f){
+    if (fabsf(wheel1_vel) > g_tuning.pickup_vel_limit || fabsf(wheel2_vel) > g_tuning.pickup_vel_limit) {
         pick_up_count++;
-        if(pick_up_count > 8){
+        if (pick_up_count > 8) {
             robot_state = 0;
         }
-    }else{
+    } else {
         pick_up_count = 0;
     }
-
 }
 
 void robot_control() {
-    float temp_u = 0.0;
-    float lqr_x = 0.0;
-    float lqr_vx = 0.0;
-    float lqr_q = 0.0;
-    float lqr_dq = 0.0;
-    update_state();
+    const int64_t now_us = esp_timer_get_time();
+    float dt_sec = (g_last_ctrl_us > 0) ? static_cast<float>(now_us - g_last_ctrl_us) * 1e-6f : 0.006f;
+    dt_sec = Clip(dt_sec, 0.001f, 0.05f);
+    g_last_ctrl_us = now_us;
 
-    if (control_mode == 1) {
-        // 云台：右轮 PD 跟俯仰，左轮 8 档旋钮，头部照旧
+    update_state();
+    update_drive_inputs(dt_sec, now_us);
+
+    float temp_u = 0.0f;
+
+    if (g_estop) {
+        tor1 = 0.0f;
+        tor2 = 0.0f;
+        active_balance_u = 0.0f;
+    } else if (control_mode == 1) {
+        // Gimbal mode: right wheel PD tracks pitch, left wheel 8-detent knob
         if (isIMUInit && !gimbal_pitch_latched) {
             gimbal_pitch_target = Clip(pitch, -45.0f, 45.0f);
             gimbal_pitch_latched = true;
         }
         if (isIMUInit) {
             const float des = Clip(gimbal_pitch_target, -45.0f, 45.0f);
+            active_pitch_ref = des;
             const float pd = gimbal_kp * (des - pitch) - gimbal_kd * dq;
             const float ff = gimbal_ff * sinf(pitch * PI / 180.0f);
-            tor2 = Clip(pd + ff, -500.0f, 500.0f);
+            tor2 = Clip(pd + ff, -g_tuning.gimbal_max_torque, g_tuning.gimbal_max_torque);
+            active_balance_u = tor2;
         } else {
-            tor2 = 0;
+            tor2 = 0.0f;
+            active_balance_u = 0.0f;
         }
 
         const float step = 1024.0f / 8.0f;
@@ -219,103 +554,126 @@ void robot_control() {
         float err = target - pos;
         if (err > 512.0f) err -= 1024.0f;
         if (err < -512.0f) err += 1024.0f;
-        if (fabsf(err) < 6.0f) err = 0.0f;  // 到位死区，避免在档位上抖动
-        tor1 = Clip(1.5f * err, -80.0f, 80.0f);
+        if (fabsf(err) < 6.0f) err = 0.0f;
+        tor1 = Clip(g_tuning.gimbal_detent_kp * err,
+                    -g_tuning.gimbal_detent_max_torque, g_tuning.gimbal_detent_max_torque);
     } else {
+        const float head_rad = q_head * PI / 180.0f;
+        const float pitch_ref = imu_zero * g_tuning.head_pitch_comp_cos * cosf(head_rad)
+                                + g_tuning.head_pitch_comp_sin * sinf(head_rad);
+        active_pitch_ref = pitch_ref;
 
-    // pid_pos.fpDes = stable_pos;
-    // pid_pos.fpFB = wheel_x;
-    // CalIWeakenPID(&pid_pos);
+        if (g_tuning.balance_algo == 1) {
+            // Cascaded PID mode (optional alternative to LQR)
+            pid_pos.fpDes = stable_pos;
+            pid_pos.fpFB = wheel_x;
+            CalcPid(&pid_pos);
 
-    // pid_vel.fpDes = vx + pid_pos.fpU;
-    // pid_vel.fpFB = wheek_vx;
-    // CalIWeakenPID(&pid_vel);
+            pid_vel.fpDes = g_smoothed_vx + (g_tuning.pos_hold_enable ? pid_pos.fpU : 0.0f);
+            pid_vel.fpFB = wheek_vx;
+            CalcPid(&pid_vel);
 
-    // pid_pit.fpDes = imu_zero*cos(q_head*PI/180.0)+ pid_vel.fpU;
-    // pid_pit.fpFB = pitch;       //调节平衡角度
-    // CalIWeakenPID(&pid_pit);
+            pid_pit.fpDes = pitch_ref + pid_vel.fpU;
+            pid_pit.fpFB = pitch;
+            CalcPid(&pid_pit);
 
-    // dq_u = -kd_pit*dq;
-    // dq_u = Clip(dq_u, -dq_u_max, dq_u_max);
-    // if(pid_pit.fpU<0&&pid_pit.fpU>-5){
-    //     pid_pit.fpU = -5;
-    // }else if(pid_pit.fpU>0&&pid_pit.fpU<5){
-    //     pid_pit.fpU = 5;
-    // }
-
-    // if(pid_pit.fpU<-20){
-    //     pid_pit.fpU = pid_pit.fpU -10;
-    // }else if(pid_pit.fpU>20){
-    //     pid_pit.fpU = pid_pit.fpU +10;
-    // }
-    // temp_u = pid_pit.fpU + dq_u;
-
-        {
-            // 离散 LQR 全状态反馈: u = -K·x, Ts≈6ms (robot_control 周期)
-            // x1 位置误差(m)  x2 速度误差(m/s)  x3 俯仰误差(deg)  x4 俯仰角速度(deg/s)
-            // pitch_ref = imu_zero·cos(head) 补偿头部姿态对平衡角的影响
-            const float pitch_ref = imu_zero * cosf(q_head * PI / 180.0f);
-            lqr_x  = wheel_x - stable_pos;
-            lqr_vx = wheek_vx - vx;
-            lqr_q  = pitch - pitch_ref;
-            lqr_dq = dq;
+            dq_u = Clip(-kd_pit * dq, -dq_u_max, dq_u_max);
+            temp_u = pid_pit.fpU + dq_u;
+        } else {
+            // Discrete LQR full-state feedback: u = -K * x
+            const float lqr_x = g_tuning.pos_hold_enable ? (wheel_x - stable_pos) : 0.0f;
+            const float lqr_vx = wheek_vx - g_smoothed_vx;
+            const float lqr_q = pitch - pitch_ref;
+            const float lqr_dq = dq;
 
             temp_u = -(lqr_k[0] * lqr_x
-                      + lqr_k[1] * lqr_vx
-                      + lqr_k[2] * lqr_q
-                      + lqr_k[3] * lqr_dq);
-
-            if (temp_u < -20.0f) {
-                temp_u -= 10.0f;
-            } else if (temp_u > 20.0f) {
-                temp_u += 10.0f;
-            }
-            temp_u = Clip(temp_u, -pid_pit.fpUMax, pid_pit.fpUMax);
+                       + lqr_k[1] * lqr_vx
+                       + lqr_k[2] * lqr_q
+                       + lqr_k[3] * lqr_dq);
         }
 
-        yaw_u = k_yaw*(yaw-q_head-stable_yaw);
-        yaw_u = Clip(yaw_u, -80, 80);
-        if(robot_state==0){
-            tor1 = 0;
-            tor2 = 0;
-        }else{
+        // Motor stiction / deadzone compensation
+        if (g_tuning.deadzone_boost > 0.0f) {
+            if (temp_u < -g_tuning.deadzone_thresh) {
+                temp_u -= g_tuning.deadzone_boost;
+            } else if (temp_u > g_tuning.deadzone_thresh) {
+                temp_u += g_tuning.deadzone_boost;
+            }
+        }
+        temp_u = Clip(temp_u, -g_tuning.max_balance_torque, g_tuning.max_balance_torque);
+        active_balance_u = temp_u;
+
+        yaw_u = Clip(k_yaw * (yaw - q_head - stable_yaw),
+                     -g_tuning.max_yaw_torque, g_tuning.max_yaw_torque);
+        if (robot_state == 0) {
+            tor1 = 0.0f;
+            tor2 = 0.0f;
+        } else {
             tor1 = -temp_u + yaw_u;
             tor2 = temp_u + yaw_u;
         }
     }
 
-    WriteByte_P_V(3, short(1500.0 - target_head_pos*10.0), 1300);
+    // Head movement sweep test, clamping, auto-look, smoothing & slew-rate limiting
+    if (g_head_sweep) {
+        float t = static_cast<float>(now_us - g_head_sweep_start_us) * 1e-6f;
+        float amp = fminf(fabsf(g_tuning.head_min_deg), fabsf(g_tuning.head_max_deg)) * 0.8f;
+        target_head_pos = amp * sinf(2.0f * PI * 0.35f * t);
+    }
+
+    float cmd_head = target_head_pos;
+    if (control_mode == 0 && fabsf(g_tuning.head_turn_look_gain) > 0.001f) {
+        cmd_head += g_tuning.head_turn_look_gain * g_smoothed_vyaw;
+    }
+    cmd_head = Clip(cmd_head, g_tuning.head_min_deg, g_tuning.head_max_deg);
+
+    // Slew-rate + exponential filter for smooth head motion
+    float desired = filtered_head_pos + g_tuning.head_smooth_alpha * (cmd_head - filtered_head_pos);
+    float max_step = g_tuning.head_max_dps * dt_sec;
+    float delta = Clip(desired - filtered_head_pos, -max_step, max_step);
+    filtered_head_pos = Clip(filtered_head_pos + delta, g_tuning.head_min_deg, g_tuning.head_max_deg);
+
+    if (g_tuning.head_torque_enable != g_last_head_torque) {
+        em3_enable(3, g_tuning.head_torque_enable ? 1 : 0);
+        g_last_head_torque = g_tuning.head_torque_enable;
+    }
+
+    if (g_tuning.head_torque_enable && !g_estop) {
+        const float dir = g_tuning.head_invert ? 1.0f : -1.0f;
+        const float raw_f = g_tuning.head_center_raw + dir * filtered_head_pos * g_tuning.head_ticks_per_deg;
+        const short raw_pos = static_cast<short>(Clip(raw_f, 500.0f, 2500.0f));
+        WriteByte_P_V(3, raw_pos, g_tuning.head_speed);
+    }
     vTaskDelay(pdMS_TO_TICKS(2));
 
-    if (control_mode == 1 || isIMUInit == 1) {
-        sendWheelTor(short(tor1), short(tor2));
+    if (!g_estop && (control_mode == 1 || isIMUInit == 1)) {
+        sendWheelTor(static_cast<short>(tor1), static_cast<short>(tor2));
     } else {
         sendWheelTor(0, 0);
     }
     vTaskDelay(pdMS_TO_TICKS(2));
 
-    if(rx_index == 0){
+    if (rx_index == 0) {
         ReadWheelState(1);
-    }else if(rx_index == 1){
+    } else if (rx_index == 1) {
         ReadWheelState(2);
-    }else if(rx_index == 2){
+    } else if (rx_index == 2) {
         ReadWheelState(11);
-    }else if(rx_index == 3){
+    } else if (rx_index == 3) {
         ReadWheelState(21);
-    }else{
+    } else {
         ReadMotorState(3);
     }
     vTaskDelay(pdMS_TO_TICKS(2));
-    if(rx_index++>4){
+    if (rx_index++ > 4) {
         rx_index = 0;
     }
 
-    // 每分钟读一次电池电压（约 7500 个周期）
+    // Read battery voltage periodically (~once per 15 seconds for fresher telemetry)
     static int voltage_counter_hover = 0;
-    if (++voltage_counter_hover % 7500 == 0) {
+    if (++voltage_counter_hover % 2000 == 0) {
         ReadServoVoltage(3);
     }
-
 }
 
 // 将 0~255 映射到 [min, max]
@@ -323,14 +681,12 @@ static int from_order_range(uint8_t b, int min, int max) {
     return min + (int)b * (max - min) / 255;
 }
 
-// LULU BLE 遥控协议解析入口
-// data: 一次 GATT 写入的完整帧（APP 侧按遥控协议打包）
+// LULU BLE 遥控协议解析入口 (preserved for board compatibility)
 void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
     if (!data || len < 7) {
         return;
     }
 
-    // 查找帧头 55 00
     size_t i = 0;
     while (i + 1 < len && !(data[i] == 0x55 && data[i + 1] == 0x00)) {
         ++i;
@@ -347,7 +703,6 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
 
     uint8_t length = frame[2];
     if (length > remaining) {
-        // 不完整帧，丢弃
         return;
     }
 
@@ -359,14 +714,13 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
     }
 
     uint8_t checksum = frame[4 + payload_len];
-    uint8_t tail0    = frame[4 + payload_len + 1];
-    uint8_t tail1    = frame[4 + payload_len + 2];
+    uint8_t tail0 = frame[4 + payload_len + 1];
+    uint8_t tail1 = frame[4 + payload_len + 2];
 
     if (tail0 != 0x00 || tail1 != 0xAA) {
         return;
     }
 
-    // 校验和：LENGTH + ORDER + PAYLOAD 所有字节
     uint32_t sum = length + order;
     for (size_t j = 0; j < payload_len; ++j) {
         sum += payload[j];
@@ -376,31 +730,21 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
         return;
     }
 
-    // 处理读命令 (ORDER_READ = 0x02)
     if (order == 0x02) {
         if (payload_len < 1) return;
         uint8_t addr = payload[0];
-        ESP_LOGI("ROBOT_BLE", "Read command: addr=0x%02X", addr);
-
-        // 构建响应帧: 55 00 LENGTH READ_READBACK(0x12) ADDR DATA... CHECKSUM 00 AA
         uint8_t resp[32];
         size_t resp_len = 0;
 
         if (addr == 0x07) {
-            // versionNumber: 返回版本字符串，如 "L-1.0.0"
             const char* version = "L-1.0.0";
             size_t ver_len = strlen(version);
-
-            // 帧格式: 55 00 LENGTH ORDER ADDR DATA... CHECKSUM 00 AA
-            // LENGTH = 整帧长度 = 2 + 1 + 1 + 1 + ver_len + 1 + 2 = 8 + ver_len
             resp[0] = 0x55;
             resp[1] = 0x00;
-            resp[2] = 8 + ver_len;  // LENGTH = 整帧长度
-            resp[3] = 0x12;         // READ_READBACK
+            resp[2] = 8 + ver_len;
+            resp[3] = 0x12;
             resp[4] = addr;
             memcpy(&resp[5], version, ver_len);
-
-            // 计算校验和
             uint32_t s = resp[2] + resp[3] + resp[4];
             for (size_t j = 0; j < ver_len; j++) s += resp[5 + j];
             resp[5 + ver_len] = (uint8_t)(0xFF - (s & 0xFF));
@@ -408,20 +752,18 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
             resp[7 + ver_len] = 0xAA;
             resp_len = 8 + ver_len;
         } else if (addr == 0x01) {
-            // battery: 返回电池电量 (0-100)
             resp[0] = 0x55;
             resp[1] = 0x00;
-            resp[2] = 8;    // LENGTH
-            resp[3] = 0x12; // READ_READBACK
+            resp[2] = 8;
+            resp[3] = 0x12;
             resp[4] = addr;
-            resp[5] = 100;  // 电池电量 100%
+            resp[5] = 100;
             uint32_t s = resp[2] + resp[3] + resp[4] + resp[5];
             resp[6] = (uint8_t)(0xFF - (s & 0xFF));
             resp[7] = 0x00;
             resp[8] = 0xAA;
             resp_len = 9;
         } else {
-            // 其他地址返回 0
             resp[0] = 0x55;
             resp[1] = 0x00;
             resp[2] = 8;
@@ -436,54 +778,43 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len) {
         }
 
         if (resp_len > 0) {
-            ESP_LOGI("ROBOT_BLE", "Sending response: len=%d, data=%02X %02X %02X %02X %02X...",
-                     resp_len, resp[0], resp[1], resp[2], resp[3], resp[4]);
             lulu_ble_send(resp, resp_len);
         }
         return;
     }
 
-    // 处理写命令 (0x00/0x01)
     if (order != 0x00 && order != 0x01) {
         return;
     }
-
     if (payload_len < 2) {
         return;
     }
 
-    uint8_t addr  = payload[0];
+    uint8_t addr = payload[0];
     uint8_t value = payload[1];
 
     switch (addr) {
-    case 0x30: { // speedVx: 前后速度
-        int v = from_order_range(value, -100, 100);
-        vx = (float)v;
-        break;
-    }
-    case 0x32: { // speedVyaw: 原地转向速度
-        int w = from_order_range(value, -100, 100);
-        vyaw = (float)w;
-        break;
-    }
-    default:
-        // 其他地址暂不处理，保留给后续扩展
-        break;
+        case 0x30: {
+            int v = from_order_range(value, -100, 100);
+            vx = (float)v;
+            break;
+        }
+        case 0x32: {
+            int w = from_order_range(value, -100, 100);
+            vyaw = (float)w;
+            break;
+        }
+        default:
+            break;
     }
 }
 
-float Clip(float fpValue, float fpMin, float fpMax)
-{
-	if(fpValue <= fpMin)
-	{
-		return fpMin;
-	}
-	else if(fpValue >= fpMax)
-	{
-		return fpMax;
-	}
-	else
-	{
-		return fpValue;
-	}
+float Clip(float fpValue, float fpMin, float fpMax) {
+    if (fpValue <= fpMin) {
+        return fpMin;
+    } else if (fpValue >= fpMax) {
+        return fpMax;
+    } else {
+        return fpValue;
+    }
 }

@@ -1,149 +1,593 @@
 #include "hover_debug_server.h"
+#include "hover_web_ui.h"
+#include "hover_espnow.h"
 #include "robot.h"
+#include "motor.h"
 #include "imu.h"
+#include "application.h"
+#include "audio_codec.h"
+#include "board.h"
+#include "display.h"
+#include "assets/lang_config.h"
+
+#if CONFIG_USE_WYOMING_PROTOCOL
+#include "wyoming_protocol.h"
+#endif
+
+#include <wifi_manager.h>
+#include <esp_heap_caps.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
 #include <cJSON.h>
-#include <string.h>
-#include <stdio.h>
 
-static const char* TAG = "HoverDebug";
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+static const char* TAG = "HoverWeb";
 
 #define DEBUG_VAR_COUNT 20
-
 float debug_var[DEBUG_VAR_COUNT] = {0};
 
 static httpd_handle_t server = NULL;
 
-// HTML页面
-static const char* INDEX_HTML = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hover Debug</title>
-    <style>
-        body { font-family: Arial, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #1a1a2e; color: #eee; }
-        h1 { color: #00d9ff; text-align: center; }
-        .section { background: #16213e; border-radius: 10px; padding: 15px; margin: 15px 0; }
-        .section h2 { color: #00d9ff; margin-top: 0; font-size: 18px; }
-        .imu-data { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-        .imu-item { background: #0f3460; padding: 15px; border-radius: 8px; text-align: center; }
-        .imu-item .label { color: #888; font-size: 12px; }
-        .imu-item .value { font-size: 24px; font-weight: bold; color: #00d9ff; }
-        .var-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-        .var-item { display: flex; align-items: center; gap: 10px; }
-        .var-item label { min-width: 100px; color: #888; }
-        .var-item input { flex: 1; padding: 8px; border: 1px solid #0f3460; border-radius: 5px; background: #0f3460; color: #fff; font-size: 16px; }
-        .var-item button { padding: 8px 15px; background: #00d9ff; border: none; border-radius: 5px; color: #000; cursor: pointer; font-weight: bold; }
-        .var-item button:hover { background: #00b8d4; }
-        .var-item.reserved input { opacity: 0.5; }
-        .status { text-align: center; padding: 10px; color: #0f0; font-size: 14px; }
-        .refresh-btn { display: block; width: 100%; padding: 12px; background: #e94560; border: none; border-radius: 5px; color: #fff; font-size: 16px; cursor: pointer; margin-top: 10px; }
-        .refresh-btn:hover { background: #c73e54; }
-    </style>
-</head>
-<body>
-    <h1>Hover Debug Panel</h1>
-    
-    <div class="section">
-        <h2>IMU Data</h2>
-        <div class="imu-data">
-            <div class="imu-item"><div class="label">Roll</div><div class="value" id="roll">--</div></div>
-            <div class="imu-item"><div class="label">Pitch</div><div class="value" id="pitch">--</div></div>
-            <div class="imu-item"><div class="label">Yaw</div><div class="value" id="yaw">--</div></div>
-        </div>
-    </div>
-    
-    <div class="section">
-        <h2>Debug Variables</h2>
-        <div class="var-grid" id="var-grid"></div>
-    </div>
-    
-    <div class="status" id="status">Ready</div>
-    <button class="refresh-btn" onclick="fetchData()">Refresh</button>
-    
-    <script>
-        const VAR_COUNT = 20;
-        const VAR_LABELS = [
-            'head', 'delta_pos', 'POS_kp', 'POS_kd', 'VEL_kp', 'VEL_ki', 'PIT_kp', 'PIT_kd', 'YAW_kp', 'delta_yaw',
-            'LQR_k0', 'LQR_k1', 'LQR_k2', 'LQR_k3',
-            'GIM_kp', 'GIM_kd', 'GIM_ff', 'var17', 'var18', 'var19'
-        ];
-        function createVarInputs() {
-            const grid = document.getElementById('var-grid');
-            for (let i = 0; i < VAR_COUNT; i++) {
-                const div = document.createElement('div');
-                div.className = 'var-item' + (i >= 17 ? ' reserved' : '');
-                div.innerHTML = `
-                    <label>${VAR_LABELS[i]}:</label>
-                    <input type="number" step="any" id="var${i}" value="0" ${i >= 17 ? 'disabled' : ''}>
-                    <button onclick="setVar(${i})" ${i >= 17 ? 'disabled' : ''}>Set</button>
-                `;
-                grid.appendChild(div);
+// Helper to read POST JSON body safely
+static cJSON* read_json_body(httpd_req_t* req) {
+    int total = req->content_len;
+    if (total <= 0 || total > 8192) {
+        return nullptr;
+    }
+    std::string body(static_cast<size_t>(total), '\0');
+    int received = 0;
+    while (received < total) {
+        int ret = httpd_req_recv(req, body.data() + received, total - received);
+        if (ret <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;
             }
+            return nullptr;
         }
-        
-        function fetchData() {
-            fetch('/api/data')
-                .then(r => r.json())
-                .then(data => {
-                    document.getElementById('roll').textContent = data.imu.roll.toFixed(2);
-                    document.getElementById('pitch').textContent = data.imu.pitch.toFixed(2);
-                    document.getElementById('yaw').textContent = data.imu.yaw.toFixed(2);
-                    if (data.vars) {
-                        for (let i = 0; i < data.vars.length; i++) {
-                            const el = document.getElementById('var' + i);
-                            if (el && document.activeElement !== el) el.value = data.vars[i];
-                        }
-                    }
-                    document.getElementById('status').textContent = 'Updated: ' + new Date().toLocaleTimeString();
-                })
-                .catch(e => {
-                    document.getElementById('status').textContent = 'Error: ' + e.message;
-                });
-        }
-        
-        function setVar(index) {
-            if (index >= 17) return;
-            const value = parseFloat(document.getElementById('var' + index).value);
-            fetch('/api/set?i=' + index + '&v=' + value)
-                .then(r => r.json())
-                .then(data => {
-                    document.getElementById('status').textContent = VAR_LABELS[index] + ' set to ' + value;
-                })
-                .catch(e => {
-                    document.getElementById('status').textContent = 'Error: ' + e.message;
-                });
-        }
-        
-        createVarInputs();
-        fetchData();
-        setInterval(fetchData, 500);
-    </script>
-</body>
-</html>
-)rawliteral";
+        received += ret;
+    }
+    return cJSON_Parse(body.c_str());
+}
 
-// GET / - 返回HTML页面
-static esp_err_t index_handler(httpd_req_t *req) {
-    httpd_resp_set_type(req, "text/html");
-    httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+static esp_err_t send_json(httpd_req_t* req, cJSON* root) {
+    char* json_str = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (json_str) {
+        httpd_resp_send(req, json_str, strlen(json_str));
+        cJSON_free(json_str);
+    } else {
+        httpd_resp_sendstr(req, "{}");
+    }
     return ESP_OK;
 }
 
-// GET /api/data - 返回IMU和变量数据
-static esp_err_t data_handler(httpd_req_t *req) {
-    cJSON *root = cJSON_CreateObject();
+static cJSON* build_config_json() {
+    const auto& t = GetHoverTuning();
+    cJSON* root = cJSON_CreateObject();
 
-    cJSON *imu = cJSON_CreateObject();
-    cJSON_AddNumberToObject(imu, "roll", roll);
-    cJSON_AddNumberToObject(imu, "pitch", pitch);
-    cJSON_AddNumberToObject(imu, "yaw", yaw);
-    cJSON_AddItemToObject(root, "imu", imu);
+    cJSON* bal = cJSON_CreateObject();
+    cJSON_AddNumberToObject(bal, "algo", t.balance_algo);
+    cJSON_AddNumberToObject(bal, "lqr_k0", lqr_k[0]);
+    cJSON_AddNumberToObject(bal, "lqr_k1", lqr_k[1]);
+    cJSON_AddNumberToObject(bal, "lqr_k2", lqr_k[2]);
+    cJSON_AddNumberToObject(bal, "lqr_k3", lqr_k[3]);
+    cJSON_AddNumberToObject(bal, "pid_pos_kp", pid_pos.fpKp);
+    cJSON_AddNumberToObject(bal, "pid_pos_ki", pid_pos.fpKi);
+    cJSON_AddNumberToObject(bal, "pid_pos_kd", pid_pos.fpKd);
+    cJSON_AddNumberToObject(bal, "pid_vel_kp", pid_vel.fpKp);
+    cJSON_AddNumberToObject(bal, "pid_vel_ki", pid_vel.fpKi);
+    cJSON_AddNumberToObject(bal, "pid_vel_kd", pid_vel.fpKd);
+    cJSON_AddNumberToObject(bal, "pid_pit_kp", pid_pit.fpKp);
+    cJSON_AddNumberToObject(bal, "pid_pit_kd", kd_pit);
+    cJSON_AddNumberToObject(bal, "dq_u_max", dq_u_max);
+    cJSON_AddNumberToObject(bal, "imu_zero", imu_zero);
+    cJSON_AddNumberToObject(bal, "head_pitch_comp_cos", t.head_pitch_comp_cos);
+    cJSON_AddNumberToObject(bal, "head_pitch_comp_sin", t.head_pitch_comp_sin);
+    cJSON_AddNumberToObject(bal, "deadzone_thresh", t.deadzone_thresh);
+    cJSON_AddNumberToObject(bal, "deadzone_boost", t.deadzone_boost);
+    cJSON_AddNumberToObject(bal, "max_balance_torque", t.max_balance_torque);
+    cJSON_AddNumberToObject(bal, "lp_vel", lp_vel);
+    cJSON_AddNumberToObject(bal, "pos_hold_enable", t.pos_hold_enable);
+    cJSON_AddNumberToObject(bal, "pos_hold_max_err", t.pos_hold_max_err);
+    cJSON_AddItemToObject(root, "balance", bal);
 
-    cJSON *vars = cJSON_CreateArray();
+    cJSON* drv = cJSON_CreateObject();
+    cJSON_AddNumberToObject(drv, "k_yaw", k_yaw);
+    cJSON_AddNumberToObject(drv, "max_yaw_torque", t.max_yaw_torque);
+    cJSON_AddNumberToObject(drv, "yaw_hold_timeout_ms", t.yaw_hold_timeout_ms);
+    cJSON_AddNumberToObject(drv, "max_drive_vx", t.max_drive_vx);
+    cJSON_AddNumberToObject(drv, "max_drive_vyaw", t.max_drive_vyaw);
+    cJSON_AddNumberToObject(drv, "drive_smooth_alpha", t.drive_smooth_alpha);
+    cJSON_AddItemToObject(root, "drive", drv);
+
+    cJSON* saf = cJSON_CreateObject();
+    cJSON_AddNumberToObject(saf, "fall_pitch_deg", t.fall_pitch_deg);
+    cJSON_AddNumberToObject(saf, "fall_roll_deg", t.fall_roll_deg);
+    cJSON_AddNumberToObject(saf, "stand_pitch_deg", t.stand_pitch_deg);
+    cJSON_AddNumberToObject(saf, "stand_roll_deg", t.stand_roll_deg);
+    cJSON_AddNumberToObject(saf, "fall_hold_ms", t.fall_hold_ms);
+    cJSON_AddNumberToObject(saf, "stand_hold_ms", t.stand_hold_ms);
+    cJSON_AddNumberToObject(saf, "pickup_vel_limit", t.pickup_vel_limit);
+    cJSON_AddItemToObject(root, "safety", saf);
+
+    cJSON* gim = cJSON_CreateObject();
+    cJSON_AddNumberToObject(gim, "kp", gimbal_kp);
+    cJSON_AddNumberToObject(gim, "kd", gimbal_kd);
+    cJSON_AddNumberToObject(gim, "ff", gimbal_ff);
+    cJSON_AddNumberToObject(gim, "max_torque", t.gimbal_max_torque);
+    cJSON_AddNumberToObject(gim, "detent_kp", t.gimbal_detent_kp);
+    cJSON_AddNumberToObject(gim, "detent_max_torque", t.gimbal_detent_max_torque);
+    cJSON_AddItemToObject(root, "gimbal", gim);
+
+    cJSON* hd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(hd, "center_raw", t.head_center_raw);
+    cJSON_AddNumberToObject(hd, "ticks_per_deg", t.head_ticks_per_deg);
+    cJSON_AddNumberToObject(hd, "speed", t.head_speed);
+    cJSON_AddNumberToObject(hd, "min_deg", t.head_min_deg);
+    cJSON_AddNumberToObject(hd, "max_deg", t.head_max_deg);
+    cJSON_AddNumberToObject(hd, "invert", t.head_invert);
+    cJSON_AddNumberToObject(hd, "smooth_alpha", t.head_smooth_alpha);
+    cJSON_AddNumberToObject(hd, "max_dps", t.head_max_dps);
+    cJSON_AddNumberToObject(hd, "turn_look_gain", t.head_turn_look_gain);
+    cJSON_AddNumberToObject(hd, "torque_enable", t.head_torque_enable);
+    cJSON_AddItemToObject(root, "head", hd);
+
+#if CONFIG_USE_WYOMING_PROTOCOL
+    if (auto* wy = WyomingProtocol::GetActiveInstance()) {
+        auto snap = wy->GetStatusSnapshot();
+        cJSON* wj = cJSON_CreateObject();
+        cJSON_AddStringToObject(wj, "name", snap.name.c_str());
+        cJSON_AddStringToObject(wj, "area", snap.area.c_str());
+        cJSON_AddNumberToObject(wj, "port", snap.port);
+        cJSON_AddNumberToObject(wj, "wake_mode", static_cast<int>(snap.wake_mode));
+        cJSON_AddItemToObject(root, "wyoming", wj);
+    }
+#endif
+
+    auto rc = hover_espnow_get_config();
+    cJSON* rcj = cJSON_CreateObject();
+    cJSON_AddBoolToObject(rcj, "enabled", rc.enabled);
+    cJSON_AddNumberToObject(rcj, "deadzone", rc.deadzone);
+    cJSON_AddNumberToObject(rcj, "slow_scale", rc.slow_scale);
+    cJSON_AddNumberToObject(rcj, "head_sensitivity", rc.head_sensitivity);
+    cJSON_AddNumberToObject(rcj, "imu_tilt_gain", rc.imu_tilt_gain);
+    cJSON_AddBoolToObject(rcj, "invert_drive", rc.invert_drive);
+    cJSON_AddBoolToObject(rcj, "invert_turn", rc.invert_turn);
+    cJSON_AddBoolToObject(rcj, "invert_head", rc.invert_head);
+    cJSON_AddNumberToObject(rcj, "offline_channel", rc.offline_channel);
+    cJSON_AddItemToObject(root, "espnow", rcj);
+
+    return root;
+}
+
+static void read_float_if(const cJSON* obj, const char* key, float& out) {
+    if (!obj) return;
+    cJSON* it = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsNumber(it)) {
+        out = static_cast<float>(it->valuedouble);
+    }
+}
+
+static void read_u8_if(const cJSON* obj, const char* key, uint8_t& out) {
+    if (!obj) return;
+    cJSON* it = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsNumber(it)) {
+        out = static_cast<uint8_t>(it->valueint);
+    } else if (cJSON_IsBool(it)) {
+        out = cJSON_IsTrue(it) ? 1 : 0;
+    }
+}
+
+// GET / - Comprehensive Single-Page Web UI
+static esp_err_t index_handler(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_send(req, HOVER_WEB_UI_HTML, strlen(HOVER_WEB_UI_HTML));
+    return ESP_OK;
+}
+
+// GET /api/status - Live Telemetry JSON
+static esp_err_t status_handler(httpd_req_t* req) {
+    cJSON* root = cJSON_CreateObject();
+
+    cJSON* imu_j = cJSON_CreateObject();
+    cJSON_AddBoolToObject(imu_j, "init", isIMUInit != 0);
+    cJSON_AddNumberToObject(imu_j, "roll", roll);
+    cJSON_AddNumberToObject(imu_j, "pitch", pitch);
+    cJSON_AddNumberToObject(imu_j, "yaw", yaw);
+    cJSON_AddNumberToObject(imu_j, "dq", dq);
+    cJSON_AddNumberToObject(imu_j, "pitch_ref", active_pitch_ref);
+    cJSON_AddItemToObject(root, "imu", imu_j);
+
+    cJSON* wh = cJSON_CreateObject();
+    cJSON_AddNumberToObject(wh, "vel1", wheel1_vel);
+    cJSON_AddNumberToObject(wh, "vel2", wheel2_vel);
+    cJSON_AddNumberToObject(wh, "vx_avg", wheek_vx);
+    cJSON_AddNumberToObject(wh, "x", wheel_x);
+    cJSON_AddNumberToObject(wh, "tor1", tor1);
+    cJSON_AddNumberToObject(wh, "tor2", tor2);
+    cJSON_AddNumberToObject(wh, "balance_u", active_balance_u);
+    cJSON_AddItemToObject(root, "wheels", wh);
+
+    cJSON* hd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(hd, "actual", q_head);
+    cJSON_AddNumberToObject(hd, "target", target_head_pos);
+    cJSON_AddNumberToObject(hd, "filtered", filtered_head_pos);
+    cJSON_AddBoolToObject(hd, "sweep", HoverIsHeadSweepActive());
+    cJSON_AddItemToObject(root, "head", hd);
+
+    cJSON* st = cJSON_CreateObject();
+    cJSON_AddNumberToObject(st, "control_mode", control_mode);
+    cJSON_AddNumberToObject(st, "robot_state", robot_state);
+    cJSON_AddBoolToObject(st, "estop", HoverIsEStop());
+    cJSON_AddNumberToObject(st, "device_state", static_cast<int>(Application::GetInstance().GetDeviceState()));
+    cJSON_AddItemToObject(root, "state", st);
+
+    int batt_pct = 0;
+    bool chg = false, dis = false;
+    Board::GetInstance().GetBatteryLevel(batt_pct, chg, dis);
+    cJSON* pwr = cJSON_CreateObject();
+    cJSON_AddNumberToObject(pwr, "voltage", servo_voltage);
+    cJSON_AddNumberToObject(pwr, "battery_pct", batt_pct);
+    cJSON_AddItemToObject(root, "power", pwr);
+
+    auto& wifi = WifiManager::GetInstance();
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    cJSON* sys = cJSON_CreateObject();
+    cJSON_AddNumberToObject(sys, "heap_internal", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(sys, "heap_psram", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddStringToObject(sys, "ip", wifi.GetIpAddress().c_str());
+    cJSON_AddStringToObject(sys, "ssid", wifi.GetSsid().c_str());
+    cJSON_AddNumberToObject(sys, "rssi", wifi.GetRssi());
+    cJSON_AddNumberToObject(sys, "channel", wifi.GetChannel());
+    cJSON_AddNumberToObject(sys, "volume", codec ? codec->output_volume() : 0);
+    cJSON_AddNumberToObject(sys, "uptime_s", static_cast<double>(esp_timer_get_time() / 1000000ULL));
+    cJSON_AddItemToObject(root, "system", sys);
+
+#if CONFIG_USE_WYOMING_PROTOCOL
+    if (auto* wy = WyomingProtocol::GetActiveInstance()) {
+        auto snap = wy->GetStatusSnapshot();
+        cJSON* wj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(wj, "running", snap.running);
+        cJSON_AddBoolToObject(wj, "ha_connected", snap.ha_connected);
+        cJSON_AddBoolToObject(wj, "satellite_running", snap.satellite_running);
+        cJSON_AddBoolToObject(wj, "streaming_mic", snap.streaming_mic);
+        cJSON_AddBoolToObject(wj, "receiving_tts", snap.receiving_tts);
+        cJSON_AddNumberToObject(wj, "port", snap.port);
+        cJSON_AddNumberToObject(wj, "wake_mode", static_cast<int>(snap.wake_mode));
+        cJSON_AddStringToObject(wj, "name", snap.name.c_str());
+        cJSON_AddStringToObject(wj, "area", snap.area.c_str());
+        cJSON_AddStringToObject(wj, "hostname", snap.hostname.c_str());
+        cJSON_AddStringToObject(wj, "peer_ip", snap.peer_ip.c_str());
+        cJSON_AddStringToObject(wj, "state", snap.state.c_str());
+        cJSON_AddStringToObject(wj, "last_transcript", snap.last_transcript.c_str());
+        cJSON_AddStringToObject(wj, "last_response", snap.last_response.c_str());
+        cJSON_AddStringToObject(wj, "last_error", snap.last_error.c_str());
+        cJSON_AddNumberToObject(wj, "pings", snap.pings_replied);
+        cJSON_AddNumberToObject(wj, "rx_chunks", snap.rx_audio_chunks);
+        cJSON_AddNumberToObject(wj, "tx_chunks", snap.tx_audio_chunks);
+        cJSON_AddItemToObject(root, "wyoming", wj);
+    }
+#endif
+
+    auto rc = hover_espnow_get_status();
+    cJSON* rcj = cJSON_CreateObject();
+    cJSON_AddBoolToObject(rcj, "running", hover_espnow_is_running());
+    cJSON_AddBoolToObject(rcj, "enabled", rc.enabled);
+    cJSON_AddBoolToObject(rcj, "paired", rc.paired);
+    cJSON_AddNumberToObject(rcj, "wifi_channel", rc.wifi_channel);
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+             rc.peer_mac[0], rc.peer_mac[1], rc.peer_mac[2],
+             rc.peer_mac[3], rc.peer_mac[4], rc.peer_mac[5]);
+    cJSON_AddStringToObject(rcj, "peer_mac", mac_str);
+    cJSON_AddStringToObject(rcj, "peer_name", rc.peer_name.c_str());
+    cJSON_AddNumberToObject(rcj, "tx_type", static_cast<int>(rc.transmitter_type));
+    cJSON_AddNumberToObject(rcj, "rx_packets", rc.rx_packets);
+    cJSON_AddNumberToObject(rcj, "tx_telemetry", rc.tx_telemetry);
+    cJSON_AddNumberToObject(rcj, "age_ms", rc.age_ms);
+    cJSON_AddNumberToObject(rcj, "lx", rc.lx);
+    cJSON_AddNumberToObject(rcj, "ly", rc.ly);
+    cJSON_AddNumberToObject(rcj, "lz", rc.lz);
+    cJSON_AddNumberToObject(rcj, "rx", rc.rx);
+    cJSON_AddNumberToObject(rcj, "ry", rc.ry);
+    cJSON_AddNumberToObject(rcj, "rz", rc.rz);
+    cJSON_AddBoolToObject(rcj, "btn_l", rc.joy_l_btn);
+    cJSON_AddBoolToObject(rcj, "btn_r", rc.joy_r_btn);
+    cJSON_AddBoolToObject(rcj, "sw1", rc.sw1);
+    cJSON_AddBoolToObject(rcj, "sw2", rc.sw2);
+    cJSON_AddBoolToObject(rcj, "sw3", rc.sw3);
+    cJSON_AddBoolToObject(rcj, "sw4", rc.sw4);
+    cJSON_AddNumberToObject(rcj, "angle_x", rc.angle_x);
+    cJSON_AddNumberToObject(rcj, "angle_y", rc.angle_y);
+    cJSON_AddItemToObject(root, "espnow", rcj);
+
+    esp_err_t res = send_json(req, root);
+    cJSON_Delete(root);
+    return res;
+}
+
+// GET /api/config
+static esp_err_t config_get_handler(httpd_req_t* req) {
+    cJSON* root = build_config_json();
+    esp_err_t res = send_json(req, root);
+    cJSON_Delete(root);
+    return res;
+}
+
+// POST /api/config
+static esp_err_t config_post_handler(httpd_req_t* req) {
+    cJSON* root = read_json_body(req);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_OK;
+    }
+
+    HoverTuningConfig cfg = GetHoverTuning();
+    bool tune_dirty = false;
+
+    if (cJSON* bal = cJSON_GetObjectItem(root, "balance"); cJSON_IsObject(bal)) {
+        read_u8_if(bal, "algo", cfg.balance_algo);
+        read_float_if(bal, "lqr_k0", cfg.lqr_k[0]);
+        read_float_if(bal, "lqr_k1", cfg.lqr_k[1]);
+        read_float_if(bal, "lqr_k2", cfg.lqr_k[2]);
+        read_float_if(bal, "lqr_k3", cfg.lqr_k[3]);
+        read_float_if(bal, "pid_pos_kp", cfg.pid_pos_kp);
+        read_float_if(bal, "pid_pos_ki", cfg.pid_pos_ki);
+        read_float_if(bal, "pid_pos_kd", cfg.pid_pos_kd);
+        read_float_if(bal, "pid_vel_kp", cfg.pid_vel_kp);
+        read_float_if(bal, "pid_vel_ki", cfg.pid_vel_ki);
+        read_float_if(bal, "pid_vel_kd", cfg.pid_vel_kd);
+        read_float_if(bal, "pid_pit_kp", cfg.pid_pit_kp);
+        read_float_if(bal, "pid_pit_kd", cfg.pid_pit_kd);
+        read_float_if(bal, "dq_u_max", cfg.dq_u_max);
+        read_float_if(bal, "imu_zero", cfg.imu_zero);
+        read_float_if(bal, "head_pitch_comp_cos", cfg.head_pitch_comp_cos);
+        read_float_if(bal, "head_pitch_comp_sin", cfg.head_pitch_comp_sin);
+        read_float_if(bal, "deadzone_thresh", cfg.deadzone_thresh);
+        read_float_if(bal, "deadzone_boost", cfg.deadzone_boost);
+        read_float_if(bal, "max_balance_torque", cfg.max_balance_torque);
+        read_float_if(bal, "lp_vel", cfg.lp_vel);
+        read_u8_if(bal, "pos_hold_enable", cfg.pos_hold_enable);
+        read_float_if(bal, "pos_hold_max_err", cfg.pos_hold_max_err);
+        tune_dirty = true;
+    }
+
+    if (cJSON* drv = cJSON_GetObjectItem(root, "drive"); cJSON_IsObject(drv)) {
+        read_float_if(drv, "k_yaw", cfg.k_yaw);
+        read_float_if(drv, "max_yaw_torque", cfg.max_yaw_torque);
+        read_float_if(drv, "yaw_hold_timeout_ms", cfg.yaw_hold_timeout_ms);
+        read_float_if(drv, "max_drive_vx", cfg.max_drive_vx);
+        read_float_if(drv, "max_drive_vyaw", cfg.max_drive_vyaw);
+        read_float_if(drv, "drive_smooth_alpha", cfg.drive_smooth_alpha);
+        tune_dirty = true;
+    }
+
+    if (cJSON* saf = cJSON_GetObjectItem(root, "safety"); cJSON_IsObject(saf)) {
+        read_float_if(saf, "fall_pitch_deg", cfg.fall_pitch_deg);
+        read_float_if(saf, "fall_roll_deg", cfg.fall_roll_deg);
+        read_float_if(saf, "stand_pitch_deg", cfg.stand_pitch_deg);
+        read_float_if(saf, "stand_roll_deg", cfg.stand_roll_deg);
+        read_float_if(saf, "fall_hold_ms", cfg.fall_hold_ms);
+        read_float_if(saf, "stand_hold_ms", cfg.stand_hold_ms);
+        read_float_if(saf, "pickup_vel_limit", cfg.pickup_vel_limit);
+        tune_dirty = true;
+    }
+
+    if (cJSON* gim = cJSON_GetObjectItem(root, "gimbal"); cJSON_IsObject(gim)) {
+        read_float_if(gim, "kp", cfg.gimbal_kp);
+        read_float_if(gim, "kd", cfg.gimbal_kd);
+        read_float_if(gim, "ff", cfg.gimbal_ff);
+        read_float_if(gim, "max_torque", cfg.gimbal_max_torque);
+        read_float_if(gim, "detent_kp", cfg.gimbal_detent_kp);
+        read_float_if(gim, "detent_max_torque", cfg.gimbal_detent_max_torque);
+        tune_dirty = true;
+    }
+
+    if (cJSON* hd = cJSON_GetObjectItem(root, "head"); cJSON_IsObject(hd)) {
+        read_float_if(hd, "center_raw", cfg.head_center_raw);
+        read_float_if(hd, "ticks_per_deg", cfg.head_ticks_per_deg);
+        if (cJSON* sp = cJSON_GetObjectItem(hd, "speed"); cJSON_IsNumber(sp)) {
+            cfg.head_speed = static_cast<int16_t>(sp->valueint);
+        }
+        read_float_if(hd, "min_deg", cfg.head_min_deg);
+        read_float_if(hd, "max_deg", cfg.head_max_deg);
+        read_u8_if(hd, "invert", cfg.head_invert);
+        read_float_if(hd, "smooth_alpha", cfg.head_smooth_alpha);
+        read_float_if(hd, "max_dps", cfg.head_max_dps);
+        read_float_if(hd, "turn_look_gain", cfg.head_turn_look_gain);
+        read_u8_if(hd, "torque_enable", cfg.head_torque_enable);
+        tune_dirty = true;
+    }
+
+    if (tune_dirty) {
+        HoverTuningApply(cfg);
+        if (cJSON* sv = cJSON_GetObjectItem(root, "save"); cJSON_IsTrue(sv)) {
+            HoverTuningSaveToNvs();
+        }
+    }
+
+#if CONFIG_USE_WYOMING_PROTOCOL
+    if (cJSON* wj = cJSON_GetObjectItem(root, "wyoming"); cJSON_IsObject(wj)) {
+        if (auto* wy = WyomingProtocol::GetActiveInstance()) {
+            auto snap = wy->GetStatusSnapshot();
+            std::string name = snap.name;
+            std::string area = snap.area;
+            int port = snap.port;
+            auto mode = snap.wake_mode;
+
+            if (cJSON* it = cJSON_GetObjectItem(wj, "name"); cJSON_IsString(it)) name = it->valuestring;
+            if (cJSON* it = cJSON_GetObjectItem(wj, "area"); cJSON_IsString(it)) area = it->valuestring;
+            if (cJSON* it = cJSON_GetObjectItem(wj, "port"); cJSON_IsNumber(it)) port = it->valueint;
+            if (cJSON* it = cJSON_GetObjectItem(wj, "wake_mode"); cJSON_IsNumber(it)) {
+                mode = (it->valueint == 1) ? WyomingProtocol::WakeMode::kHaWakeWord
+                                           : WyomingProtocol::WakeMode::kLocalWakeWord;
+            }
+            wy->UpdateConfig(name, area, port, mode);
+        }
+    }
+#endif
+
+    if (cJSON* rcj = cJSON_GetObjectItem(root, "espnow"); cJSON_IsObject(rcj)) {
+        auto rc = hover_espnow_get_config();
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "enabled"); cJSON_IsBool(it)) rc.enabled = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "deadzone"); cJSON_IsNumber(it)) rc.deadzone = it->valueint;
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "slow_scale"); cJSON_IsNumber(it)) rc.slow_scale = (float)it->valuedouble;
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "head_sensitivity"); cJSON_IsNumber(it)) rc.head_sensitivity = (float)it->valuedouble;
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "imu_tilt_gain"); cJSON_IsNumber(it)) rc.imu_tilt_gain = (float)it->valuedouble;
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "invert_drive"); cJSON_IsBool(it)) rc.invert_drive = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "invert_turn"); cJSON_IsBool(it)) rc.invert_turn = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "invert_head"); cJSON_IsBool(it)) rc.invert_head = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(rcj, "offline_channel"); cJSON_IsNumber(it)) rc.offline_channel = it->valueint;
+        hover_espnow_set_config(rc, true);
+    }
+
+    cJSON_Delete(root);
+
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddItemToObject(resp, "config", build_config_json());
+    esp_err_t res = send_json(req, resp);
+    cJSON_Delete(resp);
+    return res;
+}
+
+// POST /api/config/save
+static esp_err_t config_save_handler(httpd_req_t* req) {
+    bool ok = HoverTuningSaveToNvs();
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", ok);
+    esp_err_t res = send_json(req, resp);
+    cJSON_Delete(resp);
+    return res;
+}
+
+// POST /api/config/reset
+static esp_err_t config_reset_handler(httpd_req_t* req) {
+    bool save = true;
+    if (cJSON* body = read_json_body(req)) {
+        if (cJSON* s = cJSON_GetObjectItem(body, "save"); cJSON_IsBool(s)) {
+            save = cJSON_IsTrue(s);
+        }
+        cJSON_Delete(body);
+    }
+    HoverTuningResetDefaults(save);
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddItemToObject(resp, "config", build_config_json());
+    esp_err_t res = send_json(req, resp);
+    cJSON_Delete(resp);
+    return res;
+}
+
+// POST /api/control
+static esp_err_t control_handler(httpd_req_t* req) {
+    cJSON* root = read_json_body(req);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_OK;
+    }
+
+    if (cJSON* it = cJSON_GetObjectItem(root, "estop"); cJSON_IsBool(it)) {
+        HoverSetEStop(cJSON_IsTrue(it));
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "stop"); cJSON_IsTrue(it)) {
+        HoverClearDriveCommand(HOVER_DRIVE_SRC_WEB);
+    }
+    if (cJSON* drv = cJSON_GetObjectItem(root, "drive"); cJSON_IsObject(drv)) {
+        float cmd_vx = 0.0f, cmd_vyaw = 0.0f;
+        if (cJSON* x = cJSON_GetObjectItem(drv, "vx"); cJSON_IsNumber(x)) cmd_vx = (float)x->valuedouble;
+        if (cJSON* w = cJSON_GetObjectItem(drv, "vyaw"); cJSON_IsNumber(w)) cmd_vyaw = (float)w->valuedouble;
+        HoverSetDriveCommand(HOVER_DRIVE_SRC_WEB, cmd_vx, cmd_vyaw);
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "mode"); cJSON_IsNumber(it)) {
+        SetControlMode(it->valueint);
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "gimbal_pitch"); cJSON_IsNumber(it)) {
+        SetGimbalPitch((float)it->valuedouble, false);
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "head"); cJSON_IsNumber(it)) {
+        HoverSetHeadSweep(false);
+        const auto& t = GetHoverTuning();
+        target_head_pos = Clip((float)it->valuedouble, t.head_min_deg, t.head_max_deg);
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "head_sweep"); cJSON_IsBool(it)) {
+        HoverSetHeadSweep(cJSON_IsTrue(it));
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "move_cm"); cJSON_IsNumber(it)) {
+        stable_pos += static_cast<float>(it->valuedouble) / 100.0f;
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "rotate_deg"); cJSON_IsNumber(it)) {
+        stable_yaw += static_cast<float>(it->valuedouble);
+        yaw_ctrl_time = static_cast<float>(esp_timer_get_time() / 1000.0);
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "capture_zero"); cJSON_IsTrue(it)) {
+        HoverCapturePitchZero();
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "volume"); cJSON_IsNumber(it)) {
+        int vol = it->valueint;
+        if (vol < 0) vol = 0;
+        if (vol > 100) vol = 100;
+        if (auto* codec = Board::GetInstance().GetAudioCodec()) {
+            codec->SetOutputVolume(vol);
+        }
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "emotion"); cJSON_IsString(it) && it->valuestring) {
+        std::string emo = it->valuestring;
+        Application::GetInstance().Schedule([emo]() {
+            if (auto* d = Board::GetInstance().GetDisplay()) {
+                d->SetEmotion(emo.c_str());
+            }
+        });
+    }
+    if (cJSON* it = cJSON_GetObjectItem(root, "sound"); cJSON_IsString(it) && it->valuestring) {
+        std::string snd = it->valuestring;
+        Application::GetInstance().Schedule([snd]() {
+            auto& app = Application::GetInstance();
+            if (snd == "throttle" || snd == "success") {
+                app.PlaySound(Board::GetInstance().GetSuccessSound());
+            } else if (snd == "hi") {
+                app.PlaySound(Lang::Sounds::OGG_HI());
+            } else if (snd == "popup") {
+                app.PlaySound(Lang::Sounds::OGG_POPUP());
+            }
+        });
+    }
+#if CONFIG_USE_WYOMING_PROTOCOL
+    if (cJSON* it = cJSON_GetObjectItem(root, "wyoming_listen"); cJSON_IsTrue(it)) {
+        if (auto* wy = WyomingProtocol::GetActiveInstance()) {
+            wy->TriggerListen();
+        }
+    }
+#endif
+    if (cJSON* it = cJSON_GetObjectItem(root, "reboot"); cJSON_IsTrue(it)) {
+        Application::GetInstance().Schedule([]() {
+            Application::GetInstance().Reboot();
+        });
+    }
+
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
+    return ESP_OK;
+}
+
+// Legacy GET /api/data preserved for existing tools
+static esp_err_t data_handler(httpd_req_t* req) {
+    cJSON* root = cJSON_CreateObject();
+    cJSON* imu_j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(imu_j, "roll", roll);
+    cJSON_AddNumberToObject(imu_j, "pitch", pitch);
+    cJSON_AddNumberToObject(imu_j, "yaw", yaw);
+    cJSON_AddItemToObject(root, "imu", imu_j);
+
+    cJSON* vars = cJSON_CreateArray();
     cJSON_AddItemToArray(vars, cJSON_CreateNumber(target_head_pos));
     cJSON_AddItemToArray(vars, cJSON_CreateNumber(0));
     cJSON_AddItemToArray(vars, cJSON_CreateNumber(pid_pos.fpKp));
@@ -166,90 +610,45 @@ static esp_err_t data_handler(httpd_req_t *req) {
     cJSON_AddItemToArray(vars, cJSON_CreateNumber(0));
     cJSON_AddItemToObject(root, "vars", vars);
 
-    char *json_str = cJSON_PrintUnformatted(root);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, json_str, strlen(json_str));
-
-    cJSON_free(json_str);
+    esp_err_t res = send_json(req, root);
     cJSON_Delete(root);
-    return ESP_OK;
+    return res;
 }
 
-// GET /api/set?i=0&v=1.5 - 设置变量
-static esp_err_t set_handler(httpd_req_t *req) {
+// Legacy GET /api/set?i=0&v=1.5 preserved for existing tools
+static esp_err_t set_handler(httpd_req_t* req) {
     char buf[100];
     int buf_len = httpd_req_get_url_query_len(req) + 1;
-    if (buf_len > 1 && buf_len < sizeof(buf)) {
+    if (buf_len > 1 && buf_len < (int)sizeof(buf)) {
         httpd_req_get_url_query_str(req, buf, buf_len);
-
         char param[32];
         int index = -1;
         float value = 0.0f;
+        if (httpd_query_key_value(buf, "i", param, sizeof(param)) == ESP_OK) index = atoi(param);
+        if (httpd_query_key_value(buf, "v", param, sizeof(param)) == ESP_OK) value = atof(param);
 
-        if (httpd_query_key_value(buf, "i", param, sizeof(param)) == ESP_OK) {
-            index = atoi(param);
-        }
-        if (httpd_query_key_value(buf, "v", param, sizeof(param)) == ESP_OK) {
-            value = atof(param);
-        }
-
+        auto& t = GetHoverTuning();
         switch (index) {
-            case 0:
-                target_head_pos = value;
-                break;
-            case 1:
-                stable_pos = stable_pos + value;
-                break;
-            case 2:
-                pid_pos.fpKp = value;
-                break;
-            case 3:
-                pid_pos.fpKd = value;
-                break;
-            case 4:
-                pid_vel.fpKp = value;
-                break;
-            case 5:
-                pid_vel.fpKi = value;
-                break;
-            case 6:
-                pid_pit.fpKp = value;
-                break;
-            case 7:
-                kd_pit = value;
-                break;
-            case 8:
-                imu_zero = value;
-                break;
-            case 9:
-                stable_yaw = stable_yaw + value;
-                break;
-            case 10:
-                lqr_k[0] = value;
-                break;
-            case 11:
-                lqr_k[1] = value;
-                break;
-            case 12:
-                lqr_k[2] = value;
-                break;
-            case 13:
-                lqr_k[3] = value;
-                break;
-            case 14:
-                gimbal_kp = value;
-                break;
-            case 15:
-                gimbal_kd = value;
-                break;
-            case 16:
-                gimbal_ff = value;
-                break;
-            default:
-                break;
+            case 0: target_head_pos = value; break;
+            case 1: stable_pos += value; break;
+            case 2: pid_pos.fpKp = t.pid_pos_kp = value; break;
+            case 3: pid_pos.fpKd = t.pid_pos_kd = value; break;
+            case 4: pid_vel.fpKp = t.pid_vel_kp = value; break;
+            case 5: pid_vel.fpKi = t.pid_vel_ki = value; break;
+            case 6: pid_pit.fpKp = t.pid_pit_kp = value; break;
+            case 7: kd_pit = t.pid_pit_kd = value; break;
+            case 8: imu_zero = t.imu_zero = value; break;
+            case 9: stable_yaw += value; yaw_ctrl_time = (float)(esp_timer_get_time() / 1000.0); break;
+            case 10: lqr_k[0] = t.lqr_k[0] = value; break;
+            case 11: lqr_k[1] = t.lqr_k[1] = value; break;
+            case 12: lqr_k[2] = t.lqr_k[2] = value; break;
+            case 13: lqr_k[3] = t.lqr_k[3] = value; break;
+            case 14: gimbal_kp = t.gimbal_kp = value; break;
+            case 15: gimbal_kd = t.gimbal_kd = value; break;
+            case 16: gimbal_ff = t.gimbal_ff = value; break;
+            default: break;
         }
     }
-
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
@@ -257,36 +656,48 @@ static esp_err_t set_handler(httpd_req_t *req) {
 
 void hover_debug_server_start(void) {
     if (server != NULL) {
-        ESP_LOGW(TAG, "Server already running");
+        ESP_LOGW(TAG, "Web server already running");
         return;
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 12;
+    config.stack_size = 8192;
+    config.lru_purge_enable = true;
+    config.recv_wait_timeout = 5;
+    config.send_wait_timeout = 5;
 
     esp_err_t ret = httpd_start(&server, &config);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start server: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Failed to start web server: %s", esp_err_to_name(ret));
         return;
     }
 
-    httpd_uri_t uri_index = { .uri = "/", .method = HTTP_GET, .handler = index_handler };
-    httpd_uri_t uri_data = { .uri = "/api/data", .method = HTTP_GET, .handler = data_handler };
-    httpd_uri_t uri_set = { .uri = "/api/set", .method = HTTP_GET, .handler = set_handler };
+    const httpd_uri_t uris[] = {
+        { .uri = "/",                .method = HTTP_GET,  .handler = index_handler },
+        { .uri = "/api/status",      .method = HTTP_GET,  .handler = status_handler },
+        { .uri = "/api/config",      .method = HTTP_GET,  .handler = config_get_handler },
+        { .uri = "/api/config",      .method = HTTP_POST, .handler = config_post_handler },
+        { .uri = "/api/config/save", .method = HTTP_POST, .handler = config_save_handler },
+        { .uri = "/api/config/reset",.method = HTTP_POST, .handler = config_reset_handler },
+        { .uri = "/api/control",     .method = HTTP_POST, .handler = control_handler },
+        { .uri = "/api/data",        .method = HTTP_GET,  .handler = data_handler },
+        { .uri = "/api/set",         .method = HTTP_GET,  .handler = set_handler },
+    };
 
-    httpd_register_uri_handler(server, &uri_index);
-    httpd_register_uri_handler(server, &uri_data);
-    httpd_register_uri_handler(server, &uri_set);
+    for (const auto& u : uris) {
+        httpd_register_uri_handler(server, &u);
+    }
 
-    ESP_LOGI(TAG, "Debug server started on port 80");
+    ESP_LOGW(TAG, "RIG Hover Control & Tuning Web Server started on port 80");
 }
 
 void hover_debug_server_stop(void) {
     if (server != NULL) {
         httpd_stop(server);
         server = NULL;
-        ESP_LOGI(TAG, "Debug server stopped");
+        ESP_LOGI(TAG, "Web server stopped");
     }
 }
 

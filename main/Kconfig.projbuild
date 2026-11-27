@@ -247,6 +247,45 @@ config RECEIVE_CUSTOM_MESSAGE
     help
         Enable custom message reception, allow the device to receive custom messages from the server (preferably through the MQTT protocol)
 
+menu "Home Assistant Wyoming Satellite"
+    config USE_WYOMING_PROTOCOL
+        bool "Use Home Assistant Wyoming Satellite Protocol (replaces cloud LLM/MQTT/WebSocket)"
+        default y if BOARD_TYPE_HOVER
+        default n
+        help
+            Replace the cloud LLM/OTA/MQTT/WebSocket voice backend with a local
+            Home Assistant Assist Satellite speaking the Wyoming TCP protocol
+            (with mDNS _wyoming._tcp auto-discovery).
 
+    config WYOMING_PORT
+        int "Wyoming TCP server port"
+        depends on USE_WYOMING_PROTOCOL
+        default 10700
+        range 1024 65535
+        help
+            TCP port on which the Wyoming satellite listens for Home Assistant connections.
+
+    config WYOMING_SATELLITE_NAME
+        string "Default Wyoming Satellite Name"
+        depends on USE_WYOMING_PROTOCOL
+        default "RIG Hover"
+        help
+            Default friendly name advertised to Home Assistant (can be changed at runtime via Web UI).
+
+    config WYOMING_SATELLITE_AREA
+        string "Default Wyoming Satellite Area"
+        depends on USE_WYOMING_PROTOCOL
+        default ""
+        help
+            Optional Home Assistant area name (can be changed at runtime via Web UI).
+endmenu
+
+config HOVER_ENABLE_ESPNOW
+    bool "Enable ForgeVolt Transmitter ESP-NOW Remote Control"
+    depends on BOARD_TYPE_HOVER
+    default y
+    help
+        Enable the ESP-NOW remote control receiver compatible with forgevolt/Transmitter
+        (RCProtocol v1 / ESPNowUtilities v1).
 
 endmenu

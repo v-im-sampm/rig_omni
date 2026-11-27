@@ -8,10 +8,10 @@
 extern "C" {
 #endif
 
-// 20个调试变量 (10~13 映射 lqr_k)
+// Legacy 20 debug slots preserved for backwards compatibility
 extern float debug_var[20];
 
-// 启动/停止调试服务器
+// Start / stop the on-device HTTP Control & Tuning web server (port 80)
 void hover_debug_server_start(void);
 void hover_debug_server_stop(void);
 bool hover_debug_server_is_running(void);

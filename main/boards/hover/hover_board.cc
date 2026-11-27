@@ -28,6 +28,7 @@
 #include "robot_action.h"
 #include "imu.h"
 #include "hover_debug_server.h"
+#include "hover_espnow.h"
 
 #define TAG "HOVER"
 
@@ -593,7 +594,22 @@ public:
         if (!hover_debug_server_is_running()) {
             hover_debug_server_start();
         }
-        ESP_LOGW(TAG, "Debug panel: http://%s/", ip.c_str());
+#if CONFIG_HOVER_ENABLE_ESPNOW
+        if (!hover_espnow_is_running()) {
+            hover_espnow_start();
+        }
+#endif
+        ESP_LOGW(TAG, "Control & tuning panel: http://%s/ (or http://rig-hover.local/)", ip.c_str());
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+#if CONFIG_HOVER_ENABLE_ESPNOW
+        // Keep radio awake for reliable ESP-NOW pairing & 20 Hz transmitter frames
+        (void)level;
+        WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+#else
+        WifiBoard::SetPowerSaveLevel(level);
+#endif
     }
 
     // 从舵机 ID=3 的 PRESENT_VOLTAGE 寄存器读取电池电压

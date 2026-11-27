@@ -1,0 +1,1338 @@
+#include "wyoming_protocol.h"
+
+#include "application.h"
+#include "audio_service.h"
+#include "board.h"
+#include "display.h"
+#include "settings.h"
+#include "system_info.h"
+#include "assets/lang_config.h"
+
+#include <cJSON.h>
+#include <esp_app_desc.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <lwip/inet.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
+
+#if __has_include(<mdns.h>)
+#include <mdns.h>
+#define WYOMING_HAS_MDNS 1
+#else
+#define WYOMING_HAS_MDNS 0
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <errno.h>
+
+#define TAG "Wyoming"
+
+namespace {
+
+constexpr const char* kWyomingVersion = "1.5.4";
+constexpr size_t kMaxHeaderLineLen = 4096;
+constexpr size_t kMaxDataLen = 16384;
+constexpr size_t kMaxPayloadLen = 65536;
+constexpr int kIoTimeoutMs = 2000;
+constexpr int64_t kPlaybackTailUs = 180LL * 1000;  // 180ms I2S DMA drain tail
+
+WyomingProtocol* g_active_wyoming = nullptr;
+
+std::string MakeSafeHostname(const std::string& name) {
+    std::string out;
+    out.reserve(name.size());
+    for (char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        } else if (c == ' ' || c == '-' || c == '_') {
+            if (!out.empty() && out.back() != '-') {
+                out.push_back('-');
+            }
+        }
+    }
+    while (!out.empty() && out.back() == '-') {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        out = "rig-hover";
+    }
+    if (out.size() > 32) {
+        out.resize(32);
+    }
+    return out;
+}
+
+std::string GetMacHexCompact() {
+    std::string mac = SystemInfo::GetMacAddress();
+    std::string out;
+    out.reserve(12);
+    for (char c : mac) {
+        if (std::isxdigit(static_cast<unsigned char>(c))) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    return out.empty() ? "righover0000" : out;
+}
+
+}  // namespace
+
+WyomingProtocol* WyomingProtocol::GetActiveInstance() {
+    return g_active_wyoming;
+}
+
+WyomingProtocol::WyomingProtocol() {
+    server_sample_rate_ = 16000;
+    server_frame_duration_ = 60;
+    LoadConfigFromNvs();
+    g_active_wyoming = this;
+}
+
+WyomingProtocol::~WyomingProtocol() {
+    stop_requested_ = true;
+    if (listen_fd_ >= 0) {
+        shutdown(listen_fd_, SHUT_RDWR);
+        close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    for (int i = 0; i < 40 && running_.load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    StopMdns();
+    if (g_active_wyoming == this) {
+        g_active_wyoming = nullptr;
+    }
+}
+
+void WyomingProtocol::LoadConfigFromNvs() {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    Settings settings("wyoming", false);
+
+#ifdef CONFIG_WYOMING_SATELLITE_NAME
+    const char* default_name = CONFIG_WYOMING_SATELLITE_NAME;
+#else
+    const char* default_name = "RIG Hover";
+#endif
+#ifdef CONFIG_WYOMING_SATELLITE_AREA
+    const char* default_area = CONFIG_WYOMING_SATELLITE_AREA;
+#else
+    const char* default_area = "";
+#endif
+#ifdef CONFIG_WYOMING_PORT
+    const int default_port = CONFIG_WYOMING_PORT;
+#else
+    const int default_port = 10700;
+#endif
+
+    name_ = settings.GetString("name", default_name);
+    if (name_.empty()) {
+        name_ = default_name;
+    }
+    area_ = settings.GetString("area", default_area);
+    port_ = settings.GetInt("port", default_port);
+    if (port_ < 1024 || port_ > 65535) {
+        port_ = default_port;
+    }
+    int mode = settings.GetInt("wake_mode", static_cast<int>(WakeMode::kLocalWakeWord));
+    wake_mode_.store(mode == static_cast<int>(WakeMode::kHaWakeWord)
+                         ? WakeMode::kHaWakeWord
+                         : WakeMode::kLocalWakeWord);
+    hostname_ = MakeSafeHostname(name_);
+}
+
+void WyomingProtocol::SaveConfigToNvs() {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    Settings settings("wyoming", true);
+    settings.SetString("name", name_);
+    settings.SetString("area", area_);
+    settings.SetInt("port", port_);
+    settings.SetInt("wake_mode", static_cast<int>(wake_mode_.load()));
+}
+
+void WyomingProtocol::StartMdns() {
+#if WYOMING_HAS_MDNS
+    std::string host;
+    std::string friendly_name;
+    int port = 10700;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        host = hostname_;
+        friendly_name = name_;
+        port = port_;
+    }
+
+    if (mdns_started_) {
+        mdns_free();
+        mdns_started_ = false;
+    }
+
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    mdns_started_ = true;
+
+    mdns_hostname_set(host.c_str());
+    mdns_instance_name_set(friendly_name.c_str());
+
+    // Use MAC hex as _wyoming._tcp instance name to match wyoming-satellite
+    // convention so Home Assistant generates a stable unique_id.
+    std::string mac_id = GetMacHexCompact();
+    mdns_txt_item_t wyoming_txt[] = {
+        {"version", kWyomingVersion},
+    };
+    err = mdns_service_add(mac_id.c_str(), "_wyoming", "_tcp", static_cast<uint16_t>(port),
+                           wyoming_txt, sizeof(wyoming_txt) / sizeof(wyoming_txt[0]));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS _wyoming._tcp add failed: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGW(TAG, "mDNS advertising _wyoming._tcp (%s) on %s.local:%d",
+                 mac_id.c_str(), host.c_str(), port);
+    }
+
+    // Also advertise the on-device HTTP control panel
+    mdns_service_add(friendly_name.c_str(), "_http", "_tcp", 80, nullptr, 0);
+#else
+    ESP_LOGW(TAG, "mDNS header not available; add manually in Home Assistant via IP:%d", port_);
+#endif
+}
+
+void WyomingProtocol::StopMdns() {
+#if WYOMING_HAS_MDNS
+    if (mdns_started_) {
+        mdns_free();
+        mdns_started_ = false;
+    }
+#endif
+}
+
+bool WyomingProtocol::Start() {
+    if (running_.load()) {
+        return true;
+    }
+
+    stop_requested_ = false;
+    restart_requested_ = false;
+    StartMdns();
+
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        [](void* arg) {
+            auto* self = static_cast<WyomingProtocol*>(arg);
+            self->ServerTask();
+            self->server_task_handle_ = nullptr;
+            vTaskDelete(nullptr);
+        },
+        "wyoming_srv", 8192, this, 5, &server_task_handle_, 0);
+
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create wyoming_srv task");
+        return false;
+    }
+    return true;
+}
+
+bool WyomingProtocol::OpenAudioChannel() {
+    if (active_fd_.load() < 0 || !satellite_running_.load()) {
+        ESP_LOGW(TAG, "OpenAudioChannel requested but Home Assistant is not connected yet");
+        SetStateString("Waiting for HA");
+        if (on_audio_channel_closed_) {
+            on_audio_channel_closed_();
+        }
+        return false;
+    }
+    if (on_audio_channel_opened_) {
+        on_audio_channel_opened_();
+    }
+    return true;
+}
+
+void WyomingProtocol::CloseAudioChannel(bool send_goodbye) {
+    int fd = active_fd_.load();
+    if (streaming_mic_.exchange(false) && send_goodbye && fd >= 0) {
+        cJSON* data = cJSON_CreateObject();
+        cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
+        SendEvent(fd, "audio-stop", data);
+        cJSON_Delete(data);
+    }
+    if (on_audio_channel_closed_) {
+        on_audio_channel_closed_();
+    }
+}
+
+bool WyomingProtocol::IsAudioChannelOpened() const {
+    return active_fd_.load() >= 0 && satellite_running_.load() && streaming_mic_.load();
+}
+
+void WyomingProtocol::SendWakeWordDetected(const std::string& wake_word) {
+    pending_wake_word_ = wake_word;
+    pending_wake_word_valid_ = true;
+}
+
+void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
+    int fd = active_fd_.load();
+    if (fd < 0 || !satellite_running_.load()) {
+        ESP_LOGW(TAG, "Cannot start listening: HA not connected");
+        return;
+    }
+
+    const bool ha_wake = (wake_mode_.load() == WakeMode::kHaWakeWord);
+    bool from_wake = pending_wake_word_valid_;
+    std::string ww = pending_wake_word_;
+    pending_wake_word_valid_ = false;
+    pending_wake_word_.clear();
+
+    StartPipelineLocked(from_wake, ww, ha_wake);
+}
+
+void WyomingProtocol::SendStopListening() {
+    int fd = active_fd_.load();
+    if (streaming_mic_.exchange(false) && fd >= 0) {
+        cJSON* data = cJSON_CreateObject();
+        cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
+        SendEvent(fd, "audio-stop", data);
+        cJSON_Delete(data);
+        SetStateString("Idle");
+    }
+}
+
+void WyomingProtocol::SendAbortSpeaking(AbortReason /*reason*/) {
+    receiving_tts_ = false;
+    if (waiting_for_playback_done_.exchange(false)) {
+        int fd = active_fd_.load();
+        if (fd >= 0) {
+            SendPlayed(fd);
+        }
+    }
+}
+
+bool WyomingProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+    if (!packet || packet->payload.empty()) {
+        return true;
+    }
+    int fd = active_fd_.load();
+    if (fd < 0 || !satellite_running_.load() || !streaming_mic_.load()) {
+        return false;
+    }
+
+    int rate = packet->sample_rate > 0 ? packet->sample_rate : 16000;
+    int width = packet->sample_width > 0 ? packet->sample_width : 2;
+    int channels = packet->channels > 0 ? packet->channels : 1;
+
+    cJSON* data = cJSON_CreateObject();
+    cJSON_AddNumberToObject(data, "rate", rate);
+    cJSON_AddNumberToObject(data, "width", width);
+    cJSON_AddNumberToObject(data, "channels", channels);
+    cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
+
+    bool ok = SendEvent(fd, "audio-chunk", data, packet->payload.data(), packet->payload.size());
+    cJSON_Delete(data);
+
+    if (ok) {
+        size_t samples = packet->payload.size() / static_cast<size_t>(width * channels);
+        mic_timestamp_ms_ += static_cast<uint32_t>((samples * 1000) / static_cast<size_t>(rate));
+        tx_audio_chunks_.fetch_add(1);
+    }
+    return ok;
+}
+
+bool WyomingProtocol::SendText(const std::string& /*text*/) {
+    return true;
+}
+
+void WyomingProtocol::StartPipelineLocked(bool from_wake_word, const std::string& wake_word, bool ha_wake_mode) {
+    int fd = active_fd_.load();
+    if (fd < 0) {
+        return;
+    }
+
+    mic_timestamp_ms_ = 0;
+
+    if (!ha_wake_mode && from_wake_word && !wake_word.empty()) {
+        cJSON* det = cJSON_CreateObject();
+        cJSON_AddStringToObject(det, "name", wake_word.c_str());
+        cJSON_AddNumberToObject(det, "timestamp", 0);
+        SendEvent(fd, "detection", det);
+        cJSON_Delete(det);
+    }
+
+    cJSON* pipe = cJSON_CreateObject();
+    cJSON_AddStringToObject(pipe, "start_stage", ha_wake_mode ? "wake" : "asr");
+    cJSON_AddStringToObject(pipe, "end_stage", "tts");
+    cJSON_AddBoolToObject(pipe, "restart_on_end", ha_wake_mode);
+    if (!ha_wake_mode && from_wake_word && !wake_word.empty()) {
+        cJSON_AddStringToObject(pipe, "wake_word_name", wake_word.c_str());
+    }
+    SendEvent(fd, "run-pipeline", pipe);
+    cJSON_Delete(pipe);
+
+    cJSON* astart = cJSON_CreateObject();
+    cJSON_AddNumberToObject(astart, "rate", 16000);
+    cJSON_AddNumberToObject(astart, "width", 2);
+    cJSON_AddNumberToObject(astart, "channels", 1);
+    cJSON_AddNumberToObject(astart, "timestamp", 0);
+    SendEvent(fd, "audio-start", astart);
+    cJSON_Delete(astart);
+
+    streaming_mic_ = true;
+    SetStateString(ha_wake_mode ? "Streaming (HA Wake)" : "Listening");
+}
+
+void WyomingProtocol::TriggerListen() {
+    auto& app = Application::GetInstance();
+    if (active_fd_.load() < 0 || !satellite_running_.load()) {
+        ESP_LOGW(TAG, "TriggerListen ignored: HA not connected");
+        return;
+    }
+    if (app.GetDeviceState() == kDeviceStateIdle) {
+        app.ToggleChatState();
+    }
+}
+
+bool WyomingProtocol::UpdateConfig(const std::string& name, const std::string& area, int port, WakeMode wake_mode) {
+    if (port < 1024 || port > 65535) {
+        return false;
+    }
+
+    bool port_changed = false;
+    bool mdns_changed = false;
+    bool wake_mode_changed = (wake_mode_.load() != wake_mode);
+
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        std::string clean_name = name.empty() ? "RIG Hover" : name;
+        if (clean_name != name_ || area != area_) {
+            name_ = clean_name;
+            area_ = area;
+            hostname_ = MakeSafeHostname(name_);
+            mdns_changed = true;
+        }
+        if (port != port_) {
+            port_ = port;
+            port_changed = true;
+            mdns_changed = true;
+        }
+    }
+
+    wake_mode_.store(wake_mode);
+    SaveConfigToNvs();
+
+    if (mdns_changed) {
+        StartMdns();
+    }
+    if (port_changed) {
+        restart_requested_ = true;
+        if (listen_fd_ >= 0) {
+            shutdown(listen_fd_, SHUT_RDWR);
+            close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    } else if (wake_mode_changed && satellite_running_.load()) {
+        // Apply new wake mode immediately on next cycle
+        if (wake_mode == WakeMode::kHaWakeWord) {
+            Application::GetInstance().Schedule([]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.ToggleChatState();
+                }
+            });
+        } else {
+            SendStopListening();
+            Application::GetInstance().Schedule([]() {
+                Application::GetInstance().SetDeviceState(kDeviceStateIdle);
+            });
+        }
+    }
+    return true;
+}
+
+WyomingProtocol::StatusSnapshot WyomingProtocol::GetStatusSnapshot() const {
+    StatusSnapshot snap;
+    snap.running = running_.load();
+    snap.ha_connected = active_fd_.load() >= 0;
+    snap.satellite_running = satellite_running_.load();
+    snap.streaming_mic = streaming_mic_.load();
+    snap.receiving_tts = receiving_tts_.load();
+    snap.wake_mode = wake_mode_.load();
+    snap.pings_replied = pings_replied_.load();
+    snap.rx_audio_chunks = rx_audio_chunks_.load();
+    snap.tx_audio_chunks = tx_audio_chunks_.load();
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        snap.port = port_;
+        snap.name = name_;
+        snap.area = area_;
+        snap.hostname = hostname_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        snap.peer_ip = peer_ip_;
+        snap.state = state_str_;
+        snap.last_transcript = last_transcript_;
+        snap.last_response = last_response_;
+        snap.last_error = last_error_;
+    }
+    return snap;
+}
+
+void WyomingProtocol::SetStateString(const std::string& st) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    state_str_ = st;
+}
+
+void WyomingProtocol::EmitSyntheticJson(const char* json_str) {
+    if (!on_incoming_json_ || !json_str) {
+        return;
+    }
+    cJSON* root = cJSON_Parse(json_str);
+    if (root) {
+        on_incoming_json_(root);
+        cJSON_Delete(root);
+    }
+}
+
+void WyomingProtocol::CloseSlot(ClientSlot& slot) {
+    if (slot.fd < 0) {
+        return;
+    }
+    bool was_active = (slot.fd == active_fd_.load());
+    ESP_LOGW(TAG, "Closing Wyoming client %s (fd=%d, active=%d)",
+             slot.peer_ip.c_str(), slot.fd, was_active ? 1 : 0);
+    shutdown(slot.fd, SHUT_RDWR);
+    close(slot.fd);
+    slot.fd = -1;
+    slot.is_satellite = false;
+    slot.peer_ip.clear();
+
+    if (was_active) {
+        active_fd_.store(-1);
+        satellite_running_.store(false);
+        streaming_mic_.store(false);
+        receiving_tts_.store(false);
+        waiting_for_playback_done_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            peer_ip_.clear();
+            state_str_ = "Waiting for HA";
+        }
+        if (on_audio_channel_closed_) {
+            on_audio_channel_closed_();
+        }
+    }
+}
+
+void WyomingProtocol::ServerTask() {
+    running_ = true;
+
+    while (!stop_requested_.load()) {
+        restart_requested_ = false;
+        int bind_port = 10700;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            bind_port = port_;
+        }
+
+        int srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (srv < 0) {
+            ESP_LOGE(TAG, "socket() failed: errno=%d", errno);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(static_cast<uint16_t>(bind_port));
+
+        if (bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+            ESP_LOGE(TAG, "bind(port=%d) failed: errno=%d", bind_port, errno);
+            close(srv);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        if (listen(srv, 4) < 0) {
+            ESP_LOGE(TAG, "listen() failed: errno=%d", errno);
+            close(srv);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        listen_fd_ = srv;
+        ESP_LOGW(TAG, "Wyoming Satellite TCP server listening on port %d", bind_port);
+        SetStateString("Waiting for HA");
+
+        ClientSlot slots[kMaxClients];
+
+        while (!stop_requested_.load() && !restart_requested_.load()) {
+            fd_set readfds;
+            FD_ZERO(&readfds);
+            int max_fd = srv;
+            FD_SET(srv, &readfds);
+
+            for (int i = 0; i < kMaxClients; ++i) {
+                if (slots[i].fd >= 0) {
+                    FD_SET(slots[i].fd, &readfds);
+                    if (slots[i].fd > max_fd) {
+                        max_fd = slots[i].fd;
+                    }
+                }
+            }
+
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 25000;  // 25ms tick to check playback drain without delaying pings
+
+            int ready = select(max_fd + 1, &readfds, nullptr, nullptr, &tv);
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (stop_requested_.load() || restart_requested_.load()) {
+                    break;
+                }
+                ESP_LOGW(TAG, "select() error: errno=%d", errno);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+
+            // Accept new connection
+            if (ready > 0 && FD_ISSET(srv, &readfds)) {
+                struct sockaddr_in cli_addr = {};
+                socklen_t cli_len = sizeof(cli_addr);
+                int cfd = accept(srv, reinterpret_cast<struct sockaddr*>(&cli_addr), &cli_len);
+                if (cfd >= 0) {
+                    int nodelay = 1;
+                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                    int keepalive = 1;
+                    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+
+                    char ip_buf[INET_ADDRSTRLEN] = {};
+                    inet_ntop(AF_INET, &cli_addr.sin_addr, ip_buf, sizeof(ip_buf));
+
+                    // Pick an empty slot; if full, recycle a non-satellite probe slot first
+                    int target = -1;
+                    for (int i = 0; i < kMaxClients; ++i) {
+                        if (slots[i].fd < 0) {
+                            target = i;
+                            break;
+                        }
+                    }
+                    if (target < 0) {
+                        for (int i = 0; i < kMaxClients; ++i) {
+                            if (!slots[i].is_satellite) {
+                                CloseSlot(slots[i]);
+                                target = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (target < 0) {
+                        CloseSlot(slots[0]);
+                        target = 0;
+                    }
+
+                    slots[target].fd = cfd;
+                    slots[target].peer_ip = ip_buf;
+                    slots[target].is_satellite = false;
+                    ESP_LOGW(TAG, "Accepted Wyoming TCP client %s (fd=%d, slot=%d)", ip_buf, cfd, target);
+                }
+            }
+
+            // Handle client events
+            if (ready > 0) {
+                for (int i = 0; i < kMaxClients; ++i) {
+                    if (slots[i].fd >= 0 && FD_ISSET(slots[i].fd, &readfds)) {
+                        if (!HandleClientReadable(slots[i])) {
+                            CloseSlot(slots[i]);
+                        }
+                    }
+                }
+            }
+
+            // Asynchronously check TTS playback completion so ping/pong is never blocked
+            CheckTtsPlaybackComplete();
+        }
+
+        for (int i = 0; i < kMaxClients; ++i) {
+            CloseSlot(slots[i]);
+        }
+        if (listen_fd_ >= 0) {
+            close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    }
+
+    running_ = false;
+}
+
+void WyomingProtocol::CheckTtsPlaybackComplete() {
+    if (!waiting_for_playback_done_.load()) {
+        return;
+    }
+    auto& audio = Application::GetInstance().GetAudioService();
+    if (!audio.IsPlaybackEmpty()) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now - tts_stop_time_us_ < kPlaybackTailUs) {
+        return;
+    }
+
+    waiting_for_playback_done_.store(false);
+    int fd = active_fd_.load();
+    if (fd >= 0) {
+        SendPlayed(fd);
+    }
+
+    // Tell Application TTS playback ended
+    EmitSyntheticJson("{\"type\":\"tts\",\"state\":\"stop\"}");
+
+    // In HA wake-word mode, HA restarts the pipeline automatically (restart_on_end=true);
+    // resume streaming mic chunks once speaking completes.
+    if (wake_mode_.load() == WakeMode::kHaWakeWord && satellite_running_.load() && fd >= 0) {
+        mic_timestamp_ms_ = 0;
+        cJSON* astart = cJSON_CreateObject();
+        cJSON_AddNumberToObject(astart, "rate", 16000);
+        cJSON_AddNumberToObject(astart, "width", 2);
+        cJSON_AddNumberToObject(astart, "channels", 1);
+        cJSON_AddNumberToObject(astart, "timestamp", 0);
+        SendEvent(fd, "audio-start", astart);
+        cJSON_Delete(astart);
+        streaming_mic_ = true;
+        SetStateString("Streaming (HA Wake)");
+    } else {
+        SetStateString(satellite_running_.load() ? "Ready" : "Waiting for HA");
+    }
+}
+
+bool WyomingProtocol::ReadExact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
+    size_t got = 0;
+    int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    while (got < len) {
+        int64_t rem_us = deadline - esp_timer_get_time();
+        if (rem_us <= 0) {
+            return false;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = static_cast<long>(rem_us / 1000000LL);
+        tv.tv_usec = static_cast<long>(rem_us % 1000000LL);
+        int sel = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) {
+            if (sel < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool WyomingProtocol::ReadLine(int fd, std::string& line, size_t max_len, int timeout_ms) {
+    line.clear();
+    int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    while (line.size() < max_len) {
+        char c = 0;
+        ssize_t n = recv(fd, &c, 1, MSG_DONTWAIT);
+        if (n == 1) {
+            if (c == '\n') {
+                return true;
+            }
+            if (c != '\r') {
+                line.push_back(c);
+            }
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+            return false;
+        }
+        int64_t rem_us = deadline - esp_timer_get_time();
+        if (rem_us <= 0) {
+            return false;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = static_cast<long>(rem_us / 1000000LL);
+        tv.tv_usec = static_cast<long>(rem_us % 1000000LL);
+        int sel = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) {
+            if (sel < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+bool WyomingProtocol::SendAll(int fd, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool WyomingProtocol::SendEvent(int fd, const std::string& type, const cJSON* data,
+                                const uint8_t* payload, size_t payload_len) {
+    if (fd < 0) {
+        return false;
+    }
+
+    char* data_str = nullptr;
+    size_t data_len = 0;
+    if (data != nullptr) {
+        data_str = cJSON_PrintUnformatted(data);
+        if (data_str) {
+            data_len = std::strlen(data_str);
+        }
+    }
+
+    cJSON* header = cJSON_CreateObject();
+    cJSON_AddStringToObject(header, "type", type.c_str());
+    cJSON_AddStringToObject(header, "version", kWyomingVersion);
+    if (data_len > 0) {
+        cJSON_AddNumberToObject(header, "data_length", static_cast<double>(data_len));
+    }
+    if (payload != nullptr && payload_len > 0) {
+        cJSON_AddNumberToObject(header, "payload_length", static_cast<double>(payload_len));
+    }
+
+    char* header_str = cJSON_PrintUnformatted(header);
+    cJSON_Delete(header);
+
+    if (!header_str) {
+        if (data_str) cJSON_free(data_str);
+        return false;
+    }
+
+    std::string framed;
+    framed.reserve(std::strlen(header_str) + 1 + data_len);
+    framed.append(header_str);
+    framed.push_back('\n');
+    if (data_str && data_len > 0) {
+        framed.append(data_str, data_len);
+    }
+
+    cJSON_free(header_str);
+    if (data_str) {
+        cJSON_free(data_str);
+    }
+
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    bool ok = SendAll(fd, reinterpret_cast<const uint8_t*>(framed.data()), framed.size());
+    if (ok && payload != nullptr && payload_len > 0) {
+        ok = SendAll(fd, payload, payload_len);
+    }
+    return ok;
+}
+
+bool WyomingProtocol::HandleClientReadable(ClientSlot& slot) {
+    std::string header_line;
+    if (!ReadLine(slot.fd, header_line, kMaxHeaderLineLen, kIoTimeoutMs)) {
+        return false;
+    }
+    if (header_line.empty()) {
+        return true;
+    }
+
+    cJSON* header = cJSON_Parse(header_line.c_str());
+    if (!header) {
+        ESP_LOGW(TAG, "Invalid JSON header from %s", slot.peer_ip.c_str());
+        return false;
+    }
+
+    cJSON* type_item = cJSON_GetObjectItem(header, "type");
+    if (!cJSON_IsString(type_item) || !type_item->valuestring) {
+        cJSON_Delete(header);
+        return false;
+    }
+    std::string event_type = type_item->valuestring;
+
+    size_t data_length = 0;
+    cJSON* data_len_item = cJSON_GetObjectItem(header, "data_length");
+    if (cJSON_IsNumber(data_len_item) && data_len_item->valueint > 0) {
+        data_length = static_cast<size_t>(data_len_item->valueint);
+    }
+
+    size_t payload_length = 0;
+    cJSON* payload_len_item = cJSON_GetObjectItem(header, "payload_length");
+    if (cJSON_IsNumber(payload_len_item) && payload_len_item->valueint > 0) {
+        payload_length = static_cast<size_t>(payload_len_item->valueint);
+    }
+
+    cJSON* extra_data = nullptr;
+    if (data_length > 0) {
+        if (data_length > kMaxDataLen) {
+            ESP_LOGE(TAG, "Wyoming data_length too large: %u", static_cast<unsigned>(data_length));
+            cJSON_Delete(header);
+            return false;
+        }
+        std::string data_buf(data_length, '\0');
+        if (!ReadExact(slot.fd, reinterpret_cast<uint8_t*>(data_buf.data()), data_length, kIoTimeoutMs)) {
+            cJSON_Delete(header);
+            return false;
+        }
+        extra_data = cJSON_Parse(data_buf.c_str());
+    }
+
+    std::vector<uint8_t> payload;
+    if (payload_length > 0) {
+        if (payload_length > kMaxPayloadLen) {
+            ESP_LOGE(TAG, "Wyoming payload_length too large: %u", static_cast<unsigned>(payload_length));
+            if (extra_data) cJSON_Delete(extra_data);
+            cJSON_Delete(header);
+            return false;
+        }
+        payload.resize(payload_length);
+        if (!ReadExact(slot.fd, payload.data(), payload_length, kIoTimeoutMs)) {
+            if (extra_data) cJSON_Delete(extra_data);
+            cJSON_Delete(header);
+            return false;
+        }
+    }
+
+    // Prefer separate data_length JSON if present, else inline "data" object
+    const cJSON* data_obj = extra_data ? extra_data : cJSON_GetObjectItem(header, "data");
+    bool ok = HandleEvent(slot, event_type, data_obj,
+                          payload.empty() ? nullptr : payload.data(), payload.size());
+
+    if (extra_data) {
+        cJSON_Delete(extra_data);
+    }
+    cJSON_Delete(header);
+    return ok;
+}
+
+void WyomingProtocol::SendInfo(int fd) {
+    std::string sat_name;
+    std::string sat_area;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        sat_name = name_;
+        sat_area = area_;
+    }
+    auto* app_desc = esp_app_get_description();
+    const char* fw_ver = (app_desc && app_desc->version[0]) ? app_desc->version : "1.0.0";
+
+    cJSON* data = cJSON_CreateObject();
+    cJSON_AddItemToObject(data, "asr", cJSON_CreateArray());
+    cJSON_AddItemToObject(data, "tts", cJSON_CreateArray());
+    cJSON_AddItemToObject(data, "handle", cJSON_CreateArray());
+    cJSON_AddItemToObject(data, "intent", cJSON_CreateArray());
+
+    // Local ESP-SR wake word service info
+    cJSON* wake_arr = cJSON_CreateArray();
+    if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
+        cJSON* wp = cJSON_CreateObject();
+        cJSON_AddStringToObject(wp, "name", "esp-sr");
+        cJSON* wp_attr = cJSON_CreateObject();
+        cJSON_AddStringToObject(wp_attr, "name", "Espressif ESP-SR");
+        cJSON_AddStringToObject(wp_attr, "url", "https://github.com/espressif/esp-sr");
+        cJSON_AddItemToObject(wp, "attribution", wp_attr);
+        cJSON_AddBoolToObject(wp, "installed", true);
+        cJSON_AddStringToObject(wp, "description", "On-device WakeNet wake word detection");
+        cJSON_AddStringToObject(wp, "version", "2.3.0");
+
+        cJSON* models = cJSON_CreateArray();
+        cJSON* m1 = cJSON_CreateObject();
+        cJSON_AddStringToObject(m1, "name", "hey_kira");
+        cJSON* m1_attr = cJSON_CreateObject();
+        cJSON_AddStringToObject(m1_attr, "name", "RIG-Omni");
+        cJSON_AddStringToObject(m1_attr, "url", "https://github.com/LuwuDynamics/rig_omni");
+        cJSON_AddItemToObject(m1, "attribution", m1_attr);
+        cJSON_AddBoolToObject(m1, "installed", true);
+        cJSON_AddStringToObject(m1, "description", "On-device wake word");
+        cJSON_AddStringToObject(m1, "version", fw_ver);
+        cJSON* langs = cJSON_CreateArray();
+        cJSON_AddItemToArray(langs, cJSON_CreateString("en"));
+        cJSON_AddItemToArray(langs, cJSON_CreateString("zh"));
+        cJSON_AddItemToObject(m1, "languages", langs);
+        cJSON_AddStringToObject(m1, "phrase", "Hey Kira");
+        cJSON_AddItemToArray(models, m1);
+
+        cJSON_AddItemToObject(wp, "models", models);
+        cJSON_AddItemToArray(wake_arr, wp);
+    }
+    cJSON_AddItemToObject(data, "wake", wake_arr);
+
+    // Microphone info
+    cJSON* mic_arr = cJSON_CreateArray();
+    {
+        cJSON* mic = cJSON_CreateObject();
+        cJSON_AddStringToObject(mic, "name", "i2s-mic");
+        cJSON* attr = cJSON_CreateObject();
+        cJSON_AddStringToObject(attr, "name", "RIG-Hover");
+        cJSON_AddStringToObject(attr, "url", "https://github.com/LuwuDynamics/rig_omni");
+        cJSON_AddItemToObject(mic, "attribution", attr);
+        cJSON_AddBoolToObject(mic, "installed", true);
+        cJSON_AddStringToObject(mic, "description", "16kHz 16-bit mono I2S microphone");
+        cJSON_AddStringToObject(mic, "version", fw_ver);
+        cJSON* fmt = cJSON_CreateObject();
+        cJSON_AddNumberToObject(fmt, "rate", 16000);
+        cJSON_AddNumberToObject(fmt, "width", 2);
+        cJSON_AddNumberToObject(fmt, "channels", 1);
+        cJSON_AddItemToObject(mic, "mic_format", fmt);
+        cJSON_AddItemToArray(mic_arr, mic);
+    }
+    cJSON_AddItemToObject(data, "mic", mic_arr);
+
+    // Speaker info
+    cJSON* snd_arr = cJSON_CreateArray();
+    {
+        cJSON* snd = cJSON_CreateObject();
+        cJSON_AddStringToObject(snd, "name", "i2s-speaker");
+        cJSON* attr = cJSON_CreateObject();
+        cJSON_AddStringToObject(attr, "name", "RIG-Hover");
+        cJSON_AddStringToObject(attr, "url", "https://github.com/LuwuDynamics/rig_omni");
+        cJSON_AddItemToObject(snd, "attribution", attr);
+        cJSON_AddBoolToObject(snd, "installed", true);
+        cJSON_AddStringToObject(snd, "description", "I2S speaker with hardware resampling");
+        cJSON_AddStringToObject(snd, "version", fw_ver);
+        cJSON* fmt = cJSON_CreateObject();
+        cJSON_AddNumberToObject(fmt, "rate", 16000);
+        cJSON_AddNumberToObject(fmt, "width", 2);
+        cJSON_AddNumberToObject(fmt, "channels", 1);
+        cJSON_AddItemToObject(snd, "snd_format", fmt);
+        cJSON_AddItemToArray(snd_arr, snd);
+    }
+    cJSON_AddItemToObject(data, "snd", snd_arr);
+
+    // Satellite info (required by Home Assistant WyomingService)
+    cJSON* sat = cJSON_CreateObject();
+    cJSON_AddStringToObject(sat, "name", sat_name.c_str());
+    cJSON* sat_attr = cJSON_CreateObject();
+    cJSON_AddStringToObject(sat_attr, "name", "RIG-Omni");
+    cJSON_AddStringToObject(sat_attr, "url", "https://github.com/LuwuDynamics/rig_omni");
+    cJSON_AddItemToObject(sat, "attribution", sat_attr);
+    cJSON_AddBoolToObject(sat, "installed", true);
+    cJSON_AddStringToObject(sat, "description", "RIG Hover Balancing Robot Voice Satellite");
+    cJSON_AddStringToObject(sat, "version", fw_ver);
+    if (!sat_area.empty()) {
+        cJSON_AddStringToObject(sat, "area", sat_area.c_str());
+    }
+    cJSON_AddBoolToObject(sat, "has_vad", false);
+    cJSON* active_ww = cJSON_CreateArray();
+    if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
+        cJSON_AddItemToArray(active_ww, cJSON_CreateString("hey_kira"));
+    }
+    cJSON_AddItemToObject(sat, "active_wake_words", active_ww);
+    cJSON_AddNumberToObject(sat, "max_active_wake_words", 1);
+    cJSON_AddBoolToObject(sat, "supports_trigger", false);
+    cJSON_AddItemToObject(data, "satellite", sat);
+
+    SendEvent(fd, "info", data);
+    cJSON_Delete(data);
+}
+
+void WyomingProtocol::SendPong(int fd, const char* text) {
+    cJSON* data = cJSON_CreateObject();
+    if (text != nullptr) {
+        cJSON_AddStringToObject(data, "text", text);
+    } else {
+        cJSON_AddNullToObject(data, "text");
+    }
+    SendEvent(fd, "pong", data);
+    cJSON_Delete(data);
+    pings_replied_.fetch_add(1);
+}
+
+void WyomingProtocol::SendPlayed(int fd) {
+    SendEvent(fd, "played", nullptr);
+}
+
+bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, const cJSON* data,
+                                  const uint8_t* payload, size_t payload_len) {
+    if (type == "ping") {
+        const char* text = nullptr;
+        if (data) {
+            cJSON* t = cJSON_GetObjectItem(data, "text");
+            if (cJSON_IsString(t)) {
+                text = t->valuestring;
+            }
+        }
+        SendPong(slot.fd, text);
+        return true;
+    }
+
+    if (type == "describe") {
+        ESP_LOGI(TAG, "Received describe from %s -> sending info", slot.peer_ip.c_str());
+        SendInfo(slot.fd);
+        return true;
+    }
+
+    if (type == "run-satellite") {
+        ESP_LOGW(TAG, "Home Assistant satellite session active (%s)", slot.peer_ip.c_str());
+        slot.is_satellite = true;
+        active_fd_.store(slot.fd);
+        satellite_running_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            peer_ip_ = slot.peer_ip;
+            state_str_ = "Ready";
+            last_error_.clear();
+        }
+        if (on_connected_) {
+            on_connected_();
+        }
+        if (wake_mode_.load() == WakeMode::kHaWakeWord) {
+            Application::GetInstance().Schedule([]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.ToggleChatState();
+                }
+            });
+        }
+        return true;
+    }
+
+    if (type == "pause-satellite") {
+        ESP_LOGW(TAG, "Home Assistant paused satellite");
+        satellite_running_.store(false);
+        streaming_mic_.store(false);
+        SetStateString("Paused by HA");
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+        });
+        return true;
+    }
+
+    if (type == "detect") {
+        SetStateString("Wake Listening (HA)");
+        return true;
+    }
+
+    if (type == "detection") {
+        SetStateString("Wake Word Detected");
+        Application::GetInstance().Schedule([]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display) {
+                display->SetEmotion("listen");
+            }
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_HI());
+        });
+        return true;
+    }
+
+    if (type == "transcribe") {
+        SetStateString("Listening (STT)");
+        return true;
+    }
+
+    if (type == "voice-started") {
+        SetStateString("Hearing Speech");
+        return true;
+    }
+
+    if (type == "voice-stopped") {
+        SetStateString("Thinking");
+        if (wake_mode_.load() == WakeMode::kLocalWakeWord && streaming_mic_.exchange(false)) {
+            cJSON* stop_data = cJSON_CreateObject();
+            cJSON_AddNumberToObject(stop_data, "timestamp", mic_timestamp_ms_);
+            SendEvent(slot.fd, "audio-stop", stop_data);
+            cJSON_Delete(stop_data);
+            Application::GetInstance().Schedule([]() {
+                auto& app = Application::GetInstance();
+                app.GetAudioService().EnableVoiceProcessing(false);
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->SetEmotion("thinking");
+                }
+            });
+        }
+        return true;
+    }
+
+    if (type == "transcript") {
+        std::string text;
+        if (data) {
+            cJSON* t = cJSON_GetObjectItem(data, "text");
+            if (cJSON_IsString(t) && t->valuestring) {
+                text = t->valuestring;
+            }
+        }
+        ESP_LOGW(TAG, "STT Transcript: %s", text.c_str());
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            last_transcript_ = text;
+            state_str_ = "Thinking";
+        }
+        if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
+            streaming_mic_.store(false);
+        }
+        cJSON* msg = cJSON_CreateObject();
+        cJSON_AddStringToObject(msg, "type", "stt");
+        cJSON_AddStringToObject(msg, "text", text.c_str());
+        if (on_incoming_json_) {
+            on_incoming_json_(msg);
+        }
+        cJSON_Delete(msg);
+        return true;
+    }
+
+    if (type == "synthesize") {
+        std::string text;
+        if (data) {
+            cJSON* t = cJSON_GetObjectItem(data, "text");
+            if (cJSON_IsString(t) && t->valuestring) {
+                text = t->valuestring;
+            }
+        }
+        ESP_LOGW(TAG, "TTS Response: %s", text.c_str());
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            last_response_ = text;
+            state_str_ = "Speaking";
+        }
+        cJSON* msg = cJSON_CreateObject();
+        cJSON_AddStringToObject(msg, "type", "tts");
+        cJSON_AddStringToObject(msg, "state", "sentence_start");
+        cJSON_AddStringToObject(msg, "text", text.c_str());
+        if (on_incoming_json_) {
+            on_incoming_json_(msg);
+        }
+        cJSON_Delete(msg);
+        return true;
+    }
+
+    if (type == "audio-start") {
+        tts_sample_rate_ = 22050;
+        tts_sample_width_ = 2;
+        tts_channels_ = 1;
+        if (data) {
+            cJSON* r = cJSON_GetObjectItem(data, "rate");
+            cJSON* w = cJSON_GetObjectItem(data, "width");
+            cJSON* c = cJSON_GetObjectItem(data, "channels");
+            if (cJSON_IsNumber(r) && r->valueint > 0) tts_sample_rate_ = r->valueint;
+            if (cJSON_IsNumber(w) && w->valueint > 0) tts_sample_width_ = w->valueint;
+            if (cJSON_IsNumber(c) && c->valueint > 0) tts_channels_ = c->valueint;
+        }
+        ESP_LOGI(TAG, "TTS audio-start: %d Hz, width=%d, ch=%d",
+                 tts_sample_rate_, tts_sample_width_, tts_channels_);
+        streaming_mic_.store(false);
+        receiving_tts_.store(true);
+        waiting_for_playback_done_.store(false);
+        SetStateString("Speaking");
+
+        // Reset playback queue before any audio-chunk arrives, then transition
+        // immediately so incoming audio-chunk packets right behind audio-start
+        // are accepted by Application's OnIncomingAudio callback.
+        Application::GetInstance().GetAudioService().ResetDecoder();
+        Application::GetInstance().SetDeviceState(kDeviceStateSpeaking);
+        EmitSyntheticJson("{\"type\":\"tts\",\"state\":\"start\"}");
+        return true;
+    }
+
+    if (type == "audio-chunk") {
+        if (payload && payload_len > 0 && on_incoming_audio_) {
+            int rate = tts_sample_rate_;
+            int width = tts_sample_width_;
+            int channels = tts_channels_;
+            if (data) {
+                cJSON* r = cJSON_GetObjectItem(data, "rate");
+                cJSON* w = cJSON_GetObjectItem(data, "width");
+                cJSON* c = cJSON_GetObjectItem(data, "channels");
+                if (cJSON_IsNumber(r) && r->valueint > 0) rate = r->valueint;
+                if (cJSON_IsNumber(w) && w->valueint > 0) width = w->valueint;
+                if (cJSON_IsNumber(c) && c->valueint > 0) channels = c->valueint;
+            }
+            auto pkt = std::make_unique<AudioStreamPacket>();
+            pkt->is_pcm = true;
+            pkt->sample_rate = rate;
+            pkt->sample_width = width;
+            pkt->channels = channels;
+            pkt->payload.assign(payload, payload + payload_len);
+            rx_audio_chunks_.fetch_add(1);
+            on_incoming_audio_(std::move(pkt));
+        }
+        return true;
+    }
+
+    if (type == "audio-stop") {
+        ESP_LOGI(TAG, "TTS audio-stop received");
+        receiving_tts_.store(false);
+        tts_stop_time_us_ = esp_timer_get_time();
+        waiting_for_playback_done_.store(true);
+        return true;
+    }
+
+    if (type == "error") {
+        std::string err_text = "Pipeline error";
+        std::string err_code;
+        if (data) {
+            cJSON* t = cJSON_GetObjectItem(data, "text");
+            cJSON* c = cJSON_GetObjectItem(data, "code");
+            if (cJSON_IsString(t) && t->valuestring) err_text = t->valuestring;
+            if (cJSON_IsString(c) && c->valuestring) err_code = c->valuestring;
+        }
+        ESP_LOGW(TAG, "Wyoming error [%s]: %s", err_code.c_str(), err_text.c_str());
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            last_error_ = err_code.empty() ? err_text : (err_code + ": " + err_text);
+            state_str_ = "Ready";
+        }
+        streaming_mic_.store(false);
+        receiving_tts_.store(false);
+        waiting_for_playback_done_.store(false);
+        Application::GetInstance().Schedule([err_text]() {
+            auto& app = Application::GetInstance();
+            app.SetDeviceState(kDeviceStateIdle);
+            auto display = Board::GetInstance().GetDisplay();
+            if (display) {
+                display->ShowNotification(err_text.c_str(), 3000);
+            }
+        });
+        return true;
+    }
+
+    if (type == "timer-finished") {
+        ESP_LOGW(TAG, "Home Assistant timer finished!");
+        Application::GetInstance().Schedule([]() {
+            Application::GetInstance().Alert("Timer", "Timer finished!", "happy", Lang::Sounds::OGG_POPUP());
+        });
+        return true;
+    }
+
+    if (type == "timer-started" || type == "timer-updated" || type == "timer-cancelled") {
+        ESP_LOGI(TAG, "Received timer event: %s", type.c_str());
+        return true;
+    }
+
+    ESP_LOGD(TAG, "Unhandled Wyoming event: %s", type.c_str());
+    return true;
+}

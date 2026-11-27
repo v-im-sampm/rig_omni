@@ -181,6 +181,9 @@ else()
 endif()
 
 # Auto Select Additional Sources
+if (CONFIG_USE_WYOMING_PROTOCOL)
+    list(APPEND SOURCES "protocols/wyoming_protocol.cc")
+endif ()
 if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
     list(APPEND SOURCES "boards/common/blufi.cpp")
 endif ()
