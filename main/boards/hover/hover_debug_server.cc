@@ -8,6 +8,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "display.h"
+#include "mcp_server.h"
 #include "assets/lang_config.h"
 
 #if CONFIG_USE_WYOMING_PROTOCOL
@@ -29,28 +30,46 @@
 
 static const char* TAG = "HoverWeb";
 
+namespace {
+    extern const char engine_startup_ogg_start[] asm("_binary_engine_startup_ogg_start");
+    extern const char engine_startup_ogg_end[] asm("_binary_engine_startup_ogg_end");
+    static const std::string_view HOVER_STARTUP_SOUND {
+        static_cast<const char*>(engine_startup_ogg_start),
+        static_cast<size_t>(engine_startup_ogg_end - engine_startup_ogg_start)
+    };
+}
+
 #define DEBUG_VAR_COUNT 20
 float debug_var[DEBUG_VAR_COUNT] = {0};
 
 static httpd_handle_t server = NULL;
 
-// Helper to read POST JSON body safely
-static cJSON* read_json_body(httpd_req_t* req) {
+// Helper to read POST body as string safely
+static bool read_body_string(httpd_req_t* req, std::string& out, int max_len = 8192) {
     int total = req->content_len;
-    if (total <= 0 || total > 8192) {
-        return nullptr;
+    if (total <= 0 || total > max_len) {
+        return false;
     }
-    std::string body(static_cast<size_t>(total), '\0');
+    out.assign(static_cast<size_t>(total), '\0');
     int received = 0;
     while (received < total) {
-        int ret = httpd_req_recv(req, body.data() + received, total - received);
+        int ret = httpd_req_recv(req, out.data() + received, total - received);
         if (ret <= 0) {
             if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
                 continue;
             }
-            return nullptr;
+            return false;
         }
         received += ret;
+    }
+    return true;
+}
+
+// Helper to read POST JSON body safely
+static cJSON* read_json_body(httpd_req_t* req) {
+    std::string body;
+    if (!read_body_string(req, body, 8192)) {
+        return nullptr;
     }
     return cJSON_Parse(body.c_str());
 }
@@ -308,6 +327,13 @@ static esp_err_t status_handler(httpd_req_t* req) {
     cJSON_AddNumberToObject(rcj, "angle_y", rc.angle_y);
     cJSON_AddItemToObject(root, "espnow", rcj);
 
+    cJSON* mcp_j = cJSON_CreateObject();
+    cJSON_AddBoolToObject(mcp_j, "enabled", true);
+    cJSON_AddStringToObject(mcp_j, "endpoint", "/mcp");
+    cJSON_AddStringToObject(mcp_j, "transport", "streamable_http");
+    cJSON_AddNumberToObject(mcp_j, "tool_count", static_cast<double>(McpServer::GetInstance().GetPublicToolCount()));
+    cJSON_AddItemToObject(root, "mcp", mcp_j);
+
     esp_err_t res = send_json(req, root);
     cJSON_Delete(root);
     return res;
@@ -550,9 +576,11 @@ static esp_err_t control_handler(httpd_req_t* req) {
         std::string snd = it->valuestring;
         Application::GetInstance().Schedule([snd]() {
             auto& app = Application::GetInstance();
-            if (snd == "throttle" || snd == "success") {
-                app.PlaySound(Board::GetInstance().GetSuccessSound());
-            } else if (snd == "hi") {
+            if (snd == "startup" || snd == "bubble") {
+                app.PlaySound(HOVER_STARTUP_SOUND);
+            } else if (snd == "success") {
+                app.PlaySound(Lang::Sounds::OGG_SUCCESS());
+            } else if (snd == "hi" || snd == "chime") {
                 app.PlaySound(Lang::Sounds::OGG_HI());
             } else if (snd == "popup") {
                 app.PlaySound(Lang::Sounds::OGG_POPUP());
@@ -654,6 +682,63 @@ static esp_err_t set_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+// POST /mcp - Streamable HTTP MCP Server endpoint (JSON-RPC 2.0)
+static esp_err_t mcp_post_handler(httpd_req_t* req) {
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    std::string body;
+    if (!read_body_string(req, body, 16384)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Empty or oversized request body\"}}");
+        return ESP_OK;
+    }
+
+    std::string negotiated_ver;
+    auto resp = McpServer::GetInstance().HandleHttpRequest(body, &negotiated_ver);
+    if (!negotiated_ver.empty()) {
+        httpd_resp_set_hdr(req, "MCP-Protocol-Version", negotiated_ver.c_str());
+    }
+
+    if (!resp.has_value()) {
+        httpd_resp_set_status(req, "202 Accepted");
+        httpd_resp_send(req, nullptr, 0);
+        return ESP_OK;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp->c_str(), resp->size());
+    return ESP_OK;
+}
+
+// GET /mcp - Stateless Streamable HTTP does not expose a standalone GET SSE stream (spec: return 405)
+static esp_err_t mcp_get_handler(httpd_req_t* req) {
+    httpd_resp_set_status(req, "405 Method Not Allowed");
+    httpd_resp_set_hdr(req, "Allow", "POST, DELETE, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, nullptr, 0);
+    return ESP_OK;
+}
+
+// DELETE /mcp - Stateless session termination
+static esp_err_t mcp_delete_handler(httpd_req_t* req) {
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, nullptr, 0);
+    return ESP_OK;
+}
+
+// OPTIONS /mcp - CORS preflight for browser MCP inspectors
+static esp_err_t mcp_options_handler(httpd_req_t* req) {
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
+    httpd_resp_send(req, nullptr, 0);
+    return ESP_OK;
+}
+
 void hover_debug_server_start(void) {
     if (server != NULL) {
         ESP_LOGW(TAG, "Web server already running");
@@ -662,11 +747,11 @@ void hover_debug_server_start(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 16;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
-    config.recv_wait_timeout = 5;
-    config.send_wait_timeout = 5;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
 
     esp_err_t ret = httpd_start(&server, &config);
     if (ret != ESP_OK) {
@@ -675,22 +760,27 @@ void hover_debug_server_start(void) {
     }
 
     const httpd_uri_t uris[] = {
-        { .uri = "/",                .method = HTTP_GET,  .handler = index_handler },
-        { .uri = "/api/status",      .method = HTTP_GET,  .handler = status_handler },
-        { .uri = "/api/config",      .method = HTTP_GET,  .handler = config_get_handler },
-        { .uri = "/api/config",      .method = HTTP_POST, .handler = config_post_handler },
-        { .uri = "/api/config/save", .method = HTTP_POST, .handler = config_save_handler },
-        { .uri = "/api/config/reset",.method = HTTP_POST, .handler = config_reset_handler },
-        { .uri = "/api/control",     .method = HTTP_POST, .handler = control_handler },
-        { .uri = "/api/data",        .method = HTTP_GET,  .handler = data_handler },
-        { .uri = "/api/set",         .method = HTTP_GET,  .handler = set_handler },
+        { .uri = "/",                .method = HTTP_GET,     .handler = index_handler },
+        { .uri = "/api/status",      .method = HTTP_GET,     .handler = status_handler },
+        { .uri = "/api/config",      .method = HTTP_GET,     .handler = config_get_handler },
+        { .uri = "/api/config",      .method = HTTP_POST,    .handler = config_post_handler },
+        { .uri = "/api/config/save", .method = HTTP_POST,    .handler = config_save_handler },
+        { .uri = "/api/config/reset",.method = HTTP_POST,    .handler = config_reset_handler },
+        { .uri = "/api/control",     .method = HTTP_POST,    .handler = control_handler },
+        { .uri = "/api/data",        .method = HTTP_GET,     .handler = data_handler },
+        { .uri = "/api/set",         .method = HTTP_GET,     .handler = set_handler },
+        { .uri = "/mcp",             .method = HTTP_POST,    .handler = mcp_post_handler },
+        { .uri = "/mcp",             .method = HTTP_GET,     .handler = mcp_get_handler },
+        { .uri = "/mcp",             .method = HTTP_DELETE,  .handler = mcp_delete_handler },
+        { .uri = "/mcp",             .method = HTTP_OPTIONS, .handler = mcp_options_handler },
     };
 
     for (const auto& u : uris) {
         httpd_register_uri_handler(server, &u);
     }
 
-    ESP_LOGW(TAG, "RIG Hover Control & Tuning Web Server started on port 80");
+    ESP_LOGW(TAG, "RIG Hover Web & MCP Server started on port 80 (/mcp ready, %u tools)",
+             static_cast<unsigned>(McpServer::GetInstance().GetPublicToolCount()));
 }
 
 void hover_debug_server_stop(void) {

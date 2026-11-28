@@ -326,6 +326,14 @@ public:
     void ParseMessage(const cJSON* json);
     void ParseMessage(const std::string& message);
 
+    // Handle a single JSON-RPC 2.0 MCP message over Streamable HTTP.
+    // Returns std::nullopt for notifications (caller should reply HTTP 202 Accepted).
+    // Returns a JSON-RPC 2.0 response payload for requests (caller should reply HTTP 200 OK).
+    // Tool names are exposed with dots replaced by underscores for LLM compatibility (e.g. OpenAI/Gemini).
+    std::optional<std::string> HandleHttpRequest(const std::string& message,
+                                                 std::string* negotiated_protocol_version = nullptr);
+    size_t GetPublicToolCount() const;
+
 private:
     McpServer();
     ~McpServer();

@@ -8,7 +8,12 @@
 #include <esp_app_desc.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <esp_pthread.h>
 
 #include "application.h"
@@ -694,4 +699,342 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
             ReplyError(id, e.what());
         }
     });
+}
+
+namespace {
+
+std::string SanitizeMcpToolName(const std::string& name) {
+    std::string out;
+    out.reserve(name.size());
+    for (char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+std::string PrintAndDeleteJson(cJSON* obj) {
+    if (!obj) {
+        return "{}";
+    }
+    char* str = cJSON_PrintUnformatted(obj);
+    std::string out = str ? str : "{}";
+    if (str) {
+        cJSON_free(str);
+    }
+    cJSON_Delete(obj);
+    return out;
+}
+
+cJSON* MakeJsonRpcErrorObj(const cJSON* id, int code, const std::string& message) {
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "jsonrpc", "2.0");
+    if (id != nullptr) {
+        cJSON_AddItemToObject(resp, "id", cJSON_Duplicate(id, 1));
+    } else {
+        cJSON_AddNullToObject(resp, "id");
+    }
+    cJSON* err = cJSON_CreateObject();
+    cJSON_AddNumberToObject(err, "code", code);
+    cJSON_AddStringToObject(err, "message", message.c_str());
+    cJSON_AddItemToObject(resp, "error", err);
+    return resp;
+}
+
+cJSON* MakeJsonRpcResultObj(const cJSON* id, cJSON* result_obj) {
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "jsonrpc", "2.0");
+    if (id != nullptr) {
+        cJSON_AddItemToObject(resp, "id", cJSON_Duplicate(id, 1));
+    } else {
+        cJSON_AddNullToObject(resp, "id");
+    }
+    cJSON_AddItemToObject(resp, "result", result_obj ? result_obj : cJSON_CreateObject());
+    return resp;
+}
+
+cJSON* MakeToolErrorResultObj(const std::string& error_text) {
+    cJSON* result = cJSON_CreateObject();
+    cJSON* content = cJSON_CreateArray();
+    cJSON* item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "type", "text");
+    cJSON_AddStringToObject(item, "text", error_text.c_str());
+    cJSON_AddItemToArray(content, item);
+    cJSON_AddItemToObject(result, "content", content);
+    cJSON_AddBoolToObject(result, "isError", true);
+    return result;
+}
+
+struct SyncToolCallState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool threw = false;
+    std::string payload;
+};
+
+} // namespace
+
+size_t McpServer::GetPublicToolCount() const {
+    size_t count = 0;
+    for (const auto* tool : tools_) {
+        if (!tool->user_only()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::optional<std::string> McpServer::HandleHttpRequest(const std::string& message,
+                                                        std::string* negotiated_protocol_version) {
+    cJSON* root = cJSON_Parse(message.c_str());
+    if (root == nullptr) {
+        ESP_LOGW(TAG, "HTTP MCP parse error");
+        return PrintAndDeleteJson(MakeJsonRpcErrorObj(nullptr, -32700, "Parse error"));
+    }
+
+    auto process_single = [this, negotiated_protocol_version](const cJSON* req) -> cJSON* {
+        if (!cJSON_IsObject(req)) {
+            return MakeJsonRpcErrorObj(nullptr, -32600, "Invalid Request");
+        }
+
+        const cJSON* version = cJSON_GetObjectItem(req, "jsonrpc");
+        if (!cJSON_IsString(version) || strcmp(version->valuestring, "2.0") != 0) {
+            return MakeJsonRpcErrorObj(cJSON_GetObjectItem(req, "id"), -32600, "Invalid jsonrpc version");
+        }
+
+        const cJSON* id = cJSON_GetObjectItem(req, "id");
+        const cJSON* method = cJSON_GetObjectItem(req, "method");
+        if (!cJSON_IsString(method)) {
+            // Client JSON-RPC response (no method) -> treat as accepted notification
+            return nullptr;
+        }
+
+        std::string method_str(method->valuestring);
+
+        // Notifications (no "id" or method starts with "notifications/") return no JSON-RPC body (HTTP 202)
+        if (id == nullptr || method_str.rfind("notifications/", 0) == 0) {
+            ESP_LOGI(TAG, "HTTP MCP notification: %s", method_str.c_str());
+            return nullptr;
+        }
+
+        if (!cJSON_IsNumber(id) && !cJSON_IsString(id)) {
+            return MakeJsonRpcErrorObj(nullptr, -32600, "Invalid request id");
+        }
+
+        const cJSON* params = cJSON_GetObjectItem(req, "params");
+        if (params != nullptr && !cJSON_IsObject(params)) {
+            return MakeJsonRpcErrorObj(id, -32602, "Invalid params");
+        }
+
+        if (method_str == "initialize") {
+            std::string proto_ver = "2025-03-26";
+            if (cJSON_IsObject(params)) {
+                const cJSON* req_ver = cJSON_GetObjectItem(params, "protocolVersion");
+                if (cJSON_IsString(req_ver) && req_ver->valuestring != nullptr) {
+                    std::string rv(req_ver->valuestring);
+                    if (rv == "2024-11-05" || rv == "2025-03-26" || rv == "2025-06-18") {
+                        proto_ver = rv;
+                    }
+                }
+                const cJSON* capabilities = cJSON_GetObjectItem(params, "capabilities");
+                if (cJSON_IsObject(capabilities)) {
+                    ParseCapabilities(capabilities);
+                }
+            }
+            if (negotiated_protocol_version) {
+                *negotiated_protocol_version = proto_ver;
+            }
+
+            const auto* app_desc = esp_app_get_description();
+            cJSON* result = cJSON_CreateObject();
+            cJSON_AddStringToObject(result, "protocolVersion", proto_ver.c_str());
+
+            cJSON* caps = cJSON_CreateObject();
+            cJSON* tools_cap = cJSON_CreateObject();
+            cJSON_AddBoolToObject(tools_cap, "listChanged", false);
+            cJSON_AddItemToObject(caps, "tools", tools_cap);
+            cJSON_AddItemToObject(result, "capabilities", caps);
+
+            cJSON* info = cJSON_CreateObject();
+            cJSON_AddStringToObject(info, "name", BOARD_NAME);
+            cJSON_AddStringToObject(info, "version", app_desc ? app_desc->version : "1.0.0");
+            cJSON_AddItemToObject(result, "serverInfo", info);
+
+            ESP_LOGW(TAG, "HTTP MCP initialize -> protocolVersion=%s, tools=%u",
+                     proto_ver.c_str(), static_cast<unsigned>(GetPublicToolCount()));
+            return MakeJsonRpcResultObj(id, result);
+        }
+
+        if (method_str == "ping") {
+            return MakeJsonRpcResultObj(id, cJSON_CreateObject());
+        }
+
+        if (method_str == "tools/list") {
+            bool list_user_only_tools = false;
+            if (cJSON_IsObject(params)) {
+                const cJSON* with_user = cJSON_GetObjectItem(params, "withUserTools");
+                if (cJSON_IsBool(with_user)) {
+                    list_user_only_tools = cJSON_IsTrue(with_user);
+                }
+            }
+
+            cJSON* result = cJSON_CreateObject();
+            cJSON* tools_arr = cJSON_CreateArray();
+            for (const auto* tool : tools_) {
+                if (!list_user_only_tools && tool->user_only()) {
+                    continue;
+                }
+                cJSON* tool_obj = cJSON_Parse(tool->to_json().c_str());
+                if (!tool_obj) {
+                    continue;
+                }
+                // Replace dots with underscores for OpenAI / Gemini / Anthropic tool name compatibility
+                std::string safe_name = SanitizeMcpToolName(tool->name());
+                cJSON_ReplaceItemInObject(tool_obj, "name", cJSON_CreateString(safe_name.c_str()));
+                cJSON_AddItemToArray(tools_arr, tool_obj);
+            }
+            cJSON_AddItemToObject(result, "tools", tools_arr);
+            return MakeJsonRpcResultObj(id, result);
+        }
+
+        if (method_str == "resources/list") {
+            cJSON* result = cJSON_CreateObject();
+            cJSON_AddItemToObject(result, "resources", cJSON_CreateArray());
+            return MakeJsonRpcResultObj(id, result);
+        }
+
+        if (method_str == "prompts/list") {
+            cJSON* result = cJSON_CreateObject();
+            cJSON_AddItemToObject(result, "prompts", cJSON_CreateArray());
+            return MakeJsonRpcResultObj(id, result);
+        }
+
+        if (method_str == "tools/call") {
+            if (!cJSON_IsObject(params)) {
+                return MakeJsonRpcErrorObj(id, -32602, "Missing params");
+            }
+            const cJSON* name_item = cJSON_GetObjectItem(params, "name");
+            if (!cJSON_IsString(name_item) || !name_item->valuestring) {
+                return MakeJsonRpcErrorObj(id, -32602, "Missing tool name");
+            }
+            const cJSON* args_item = cJSON_GetObjectItem(params, "arguments");
+            if (args_item != nullptr && !cJSON_IsObject(args_item)) {
+                return MakeJsonRpcErrorObj(id, -32602, "Invalid tool arguments");
+            }
+
+            std::string req_name(name_item->valuestring);
+            auto tool_iter = std::find_if(tools_.begin(), tools_.end(),
+                                          [&req_name](const McpTool* t) {
+                                              return t->name() == req_name ||
+                                                     SanitizeMcpToolName(t->name()) == req_name;
+                                          });
+            if (tool_iter == tools_.end()) {
+                ESP_LOGW(TAG, "HTTP MCP unknown tool: %s", req_name.c_str());
+                return MakeJsonRpcErrorObj(id, -32602, "Unknown tool: " + req_name);
+            }
+
+            PropertyList arguments = (*tool_iter)->properties();
+            try {
+                for (auto& argument : arguments) {
+                    bool found = false;
+                    if (cJSON_IsObject(args_item)) {
+                        const cJSON* value = cJSON_GetObjectItem(args_item, argument.name().c_str());
+                        if (argument.type() == kPropertyTypeBoolean && cJSON_IsBool(value)) {
+                            argument.set_value<bool>(cJSON_IsTrue(value));
+                            found = true;
+                        } else if (argument.type() == kPropertyTypeInteger && cJSON_IsNumber(value)) {
+                            argument.set_value<int>(static_cast<int>(std::lround(value->valuedouble)));
+                            found = true;
+                        } else if (argument.type() == kPropertyTypeString && cJSON_IsString(value) && value->valuestring) {
+                            argument.set_value<std::string>(value->valuestring);
+                            found = true;
+                        }
+                    }
+                    if (!argument.has_default_value() && !found) {
+                        return MakeJsonRpcErrorObj(id, -32602, "Missing valid argument: " + argument.name());
+                    }
+                }
+            } catch (const std::exception& e) {
+                return MakeJsonRpcErrorObj(id, -32602, e.what());
+            }
+
+            ESP_LOGW(TAG, "HTTP MCP tools/call: %s", (*tool_iter)->name().c_str());
+
+            auto state = std::make_shared<SyncToolCallState>();
+            McpTool* tool_ptr = *tool_iter;
+            Application::GetInstance().Schedule([state, tool_ptr, arguments = std::move(arguments)]() {
+                std::string result_payload;
+                bool threw = false;
+                try {
+                    result_payload = tool_ptr->Call(arguments);
+                } catch (const std::exception& e) {
+                    threw = true;
+                    result_payload = e.what();
+                } catch (...) {
+                    threw = true;
+                    result_payload = "Unknown tool execution error";
+                }
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->payload = std::move(result_payload);
+                    state->threw = threw;
+                    state->done = true;
+                }
+                state->cv.notify_one();
+            });
+
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (!state->cv.wait_for(lock, std::chrono::seconds(10), [&state]() { return state->done; })) {
+                ESP_LOGE(TAG, "HTTP MCP tool timed out: %s", (*tool_iter)->name().c_str());
+                return MakeJsonRpcResultObj(id, MakeToolErrorResultObj("Tool execution timed out"));
+            }
+
+            if (state->threw) {
+                ESP_LOGW(TAG, "HTTP MCP tool error (%s): %s", (*tool_iter)->name().c_str(), state->payload.c_str());
+                return MakeJsonRpcResultObj(id, MakeToolErrorResultObj(state->payload));
+            }
+
+            cJSON* call_result = cJSON_Parse(state->payload.c_str());
+            if (!call_result) {
+                return MakeJsonRpcResultObj(id, MakeToolErrorResultObj("Invalid tool result JSON"));
+            }
+            return MakeJsonRpcResultObj(id, call_result);
+        }
+
+        ESP_LOGW(TAG, "HTTP MCP method not found: %s", method_str.c_str());
+        return MakeJsonRpcErrorObj(id, -32601, "Method not found: " + method_str);
+    };
+
+    if (cJSON_IsArray(root)) {
+        int count = cJSON_GetArraySize(root);
+        if (count == 0) {
+            cJSON_Delete(root);
+            return PrintAndDeleteJson(MakeJsonRpcErrorObj(nullptr, -32600, "Empty batch"));
+        }
+        cJSON* batch_resp = cJSON_CreateArray();
+        for (int i = 0; i < count; ++i) {
+            cJSON* item_resp = process_single(cJSON_GetArrayItem(root, i));
+            if (item_resp != nullptr) {
+                cJSON_AddItemToArray(batch_resp, item_resp);
+            }
+        }
+        cJSON_Delete(root);
+        if (cJSON_GetArraySize(batch_resp) == 0) {
+            cJSON_Delete(batch_resp);
+            return std::nullopt;
+        }
+        return PrintAndDeleteJson(batch_resp);
+    }
+
+    cJSON* single_resp = process_single(root);
+    cJSON_Delete(root);
+    if (single_resp == nullptr) {
+        return std::nullopt;
+    }
+    return PrintAndDeleteJson(single_resp);
 }

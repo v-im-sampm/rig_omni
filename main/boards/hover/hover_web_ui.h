@@ -153,7 +153,7 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       </div>
       <div class="btn-row">
         <button class="btn primary" onclick="sendCtrl({wyoming_listen:true})">Talk to HA</button>
-        <button class="btn" onclick="sendCtrl({sound:'throttle'})">Throttle SFX</button>
+        <button class="btn" onclick="sendCtrl({sound:'startup'})">Startup SFX</button>
         <button class="btn" onclick="sendCtrl({sound:'hi'})">Hi Chime</button>
         <button class="btn" onclick="sendCtrl({emotion:'neutral'})">Neutral</button>
         <button class="btn" onclick="sendCtrl({emotion:'happy'})">Happy</button>
@@ -310,6 +310,13 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="note">
         In Home Assistant go to <b>Settings &rarr; Devices &amp; Services &rarr; Add Integration &rarr; Wyoming Protocol</b>.
         RIG Hover advertises <code>_wyoming._tcp</code> via mDNS automatically, or enter the IP and Port above manually.
+      </div>
+      <h3 style="margin-top:14px;">MCP Server (Home Assistant Tools)</h3>
+      <div class="kv"><span>Streamable HTTP URL</span><span class="mono" id="mcpUrl">--</span></div>
+      <div class="kv"><span>Exposed Tools</span><span class="mono" id="mcpTools">--</span></div>
+      <div class="note">
+        In Home Assistant go to <b>Settings &rarr; Devices &amp; Services &rarr; Add Integration &rarr; Model Context Protocol</b>
+        and enter the Streamable HTTP URL above to let Assist control movement, head angle, mode, emotions, and volume.
       </div>
     </div>
 
@@ -821,6 +828,10 @@ async function pollStatus(){
       $('wyStt').textContent=w.last_transcript||'--';
       $('wyTts').textContent=w.last_response||'--';
       $('wyErr').textContent=w.last_error||'None';
+    }
+    if(s.mcp){
+      $('mcpUrl').textContent=`http://${s.system.ip}${s.mcp.endpoint}`;
+      $('mcpTools').textContent=`${s.mcp.tool_count} tools`;
     }
     $('sysNet').textContent=`${s.system.ssid} (${s.system.ip})`;
     $('sysHeap').textContent=`${(s.system.heap_internal/1024).toFixed(0)}KB / ${(s.system.heap_psram/1024).toFixed(0)}KB`;

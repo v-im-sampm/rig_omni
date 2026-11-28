@@ -15,6 +15,7 @@
 #include <wifi_manager.h>
 #include <esp_log.h>
 #include <cJSON.h>
+#include <cstdlib>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -34,19 +35,12 @@
 
 // Hover 专属音效
 namespace {
-    // 开机音效 (0~3s)
+    // 开机音效 (Bubble Bot)
     extern const char engine_startup_ogg_start[] asm("_binary_engine_startup_ogg_start");
     extern const char engine_startup_ogg_end[] asm("_binary_engine_startup_ogg_end");
     static const std::string_view STARTUP_SOUND {
         static_cast<const char*>(engine_startup_ogg_start),
         static_cast<size_t>(engine_startup_ogg_end - engine_startup_ogg_start)
-    };
-    // 油门音效 (8s~结尾)
-    extern const char engine_throttle_ogg_start[] asm("_binary_engine_throttle_ogg_start");
-    extern const char engine_throttle_ogg_end[] asm("_binary_engine_throttle_ogg_end");
-    static const std::string_view THROTTLE_SOUND {
-        static_cast<const char*>(engine_throttle_ogg_start),
-        static_cast<size_t>(engine_throttle_ogg_end - engine_throttle_ogg_start)
     };
 }
 
@@ -213,12 +207,12 @@ private:
                     app.PlaySound(STARTUP_SOUND);
                     ESP_LOGI(TAG, "Single tap: random head shake to %d deg + startup sound", angle);
                 } else if (board->touch_tap_count_ >= 2) {
-                    // 双击：播放油门音效 + 原地转圈
+                    // 双击：播放提示音 + 原地转圈
                     auto& app = Application::GetInstance();
-                    app.PlaySound(THROTTLE_SOUND);
+                    app.PlaySound(Lang::Sounds::OGG_SUCCESS());
                     stable_yaw += 360.0f;
                     yaw_ctrl_time = esp_timer_get_time() / 1000.0;
-                    ESP_LOGI(TAG, "Double tap: spin 360° + throttle sound");
+                    ESP_LOGI(TAG, "Double tap: spin 360° + success chime");
                 }
                 board->touch_tap_count_ = 0;
             },
@@ -269,7 +263,7 @@ private:
                     ESP_LOGW(TAG, "Long press detected (>3s), resetting NVS...");
                     // 播放提示音（如果可用）
                     auto& app = Application::GetInstance();
-                    app.PlaySound(THROTTLE_SOUND);
+                    app.PlaySound(Lang::Sounds::OGG_POPUP());
                     vTaskDelay(pdMS_TO_TICKS(500));
                     
                     // 清除 NVS
@@ -323,7 +317,7 @@ private:
                     // 长按 >3s：重置 NVS
                     ESP_LOGW(TAG, "Touch long press detected (>3s), resetting NVS...");
                     auto& app = Application::GetInstance();
-                    app.PlaySound(THROTTLE_SOUND);
+                    app.PlaySound(Lang::Sounds::OGG_POPUP());
                     vTaskDelay(pdMS_TO_TICKS(500));
                     esp_err_t ret = nvs_flash_erase();
                     if (ret == ESP_OK) {
@@ -372,86 +366,128 @@ private:
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
         mcp_server.AddTool("self.robot.head_angle",
-            "设置机器头部角度,角度正负45,0为中间,正为左扭头,负为右扭头",
+            "Rotate the robot's head left or right. Angle in degrees (-75 to 75): 0 is center, positive turns left, negative turns right. / 设置机器头部角度",
             PropertyList({
                 Property("angle", kPropertyTypeInteger, -75, 75),
             }), [this](const PropertyList& properties) -> ReturnValue {
                 int angle = properties["angle"].value<int>();
-                ESP_LOGI(TAG, "SetHeadAngle called with angle=%d", angle);
+                ESP_LOGI(TAG, "MCP head_angle=%d", angle);
+                HoverSetHeadSweep(false);
                 target_head_pos = angle;
-                return true;
+                return std::string("Head angle set to ") + std::to_string(angle) + " degrees";
             });
 
         mcp_server.AddTool("self.robot.move",
-            "设置前进后退距离,单位厘米,正为前进,负为后退,不说具体值默认10厘米",
+            "Move the balancing robot forward or backward in centimeters. Positive moves forward, negative moves backward (range -50 to 50 cm, default 15 cm). / 设置前进后退距离(厘米)",
             PropertyList({
-                Property("distance", kPropertyTypeInteger, -20, 20),
+                Property("distance", kPropertyTypeInteger, 15, -50, 50),
             }), [this](const PropertyList& properties) -> ReturnValue {
                 int distance = properties["distance"].value<int>();
-                ESP_LOGI(TAG, "SetHeadAngle called with move distance=%d", distance);
-                stable_pos = stable_pos + distance/100.0;
-                return true;
+                ESP_LOGI(TAG, "MCP move distance=%d cm", distance);
+                stable_pos = stable_pos + distance / 100.0f;
+                return std::string("Moving ") + (distance >= 0 ? "forward " : "backward ") + std::to_string(std::abs(distance)) + " cm";
             });
 
         mcp_server.AddTool("self.robot.rotate",
-            "设置运动旋转角度,机身旋转注意和头部旋转区分!单位度,正为左,负为右,不说具体值默认30度",
+            "Rotate or spin the robot body in place (distinct from turning the head). Angle in degrees (-360 to 360): positive turns left, negative turns right, 360 for a full spin, default 90. / 机身旋转角度(度)",
             PropertyList({
-                Property("angle", kPropertyTypeInteger, -180, 180),
+                Property("angle", kPropertyTypeInteger, 90, -360, 360),
             }), [this](const PropertyList& properties) -> ReturnValue {
                 int angle = properties["angle"].value<int>();
-                ESP_LOGI(TAG, "SetHeadAngle called with rotate angle=%d", angle);
+                ESP_LOGI(TAG, "MCP rotate angle=%d deg", angle);
                 stable_yaw = stable_yaw + angle;
-                yaw_ctrl_time = esp_timer_get_time()/1000.0;  // 下达命令才yaw闭环运动，平时yaw不闭环
-                return true;
+                yaw_ctrl_time = esp_timer_get_time() / 1000.0;
+                return std::string("Rotating robot body by ") + std::to_string(angle) + " degrees";
             });
 
         mcp_server.AddTool("self.robot.set_mode",
-            "切换到小车模式或云台模式。用户说「变成云台」「云台模式」「放到台座」时 mode=gimbal；"
-            "用户说「变成小车」「小车模式」「恢复平衡」时 mode=car。",
+            "Switch robot operating mode between self-balancing car mode ('car') and stationary desk gimbal mode ('gimbal'). / 切换小车模式或云台模式",
             PropertyList({
                 Property("mode", kPropertyTypeString)
             }), [](const PropertyList& properties) -> ReturnValue {
                 auto mode = properties["mode"].value<std::string>();
                 if (mode == "gimbal" || mode == "yun_tai" || mode == "云台") {
                     SetControlMode(1);
-                    return std::string("已切换到云台模式");
+                    return std::string("Switched to gimbal mode");
                 }
                 if (mode == "car" || mode == "xiao_che" || mode == "小车") {
                     SetControlMode(0);
-                    return std::string("已切换到小车模式");
+                    return std::string("Switched to balancing car mode");
                 }
-                return std::string("未知模式，请使用 car 或 gimbal");
+                return std::string("Unknown mode; use 'car' or 'gimbal'");
             });
 
         mcp_server.AddTool("self.robot.pitch",
-            "云台模式下调整机身俯仰，仅云台模式生效；小车模式调用则直接返回不动作。"
-            "用户说抬头、头抬高：relative=1，angle 为正（不说度数默认 15）；"
-            "说低头、低下：relative=1，angle 为负（不说度数默认 -15）；"
-            "说设定到某角度、俯仰到某度：relative=0，angle 为绝对角度。"
-            "0 为水平，正为抬头（内部会取反写入目标），负为低头，范围 ±45。",
+            "Adjust robot body pitch angle in gimbal mode only (-45 to 45 degrees). Positive tilts up, negative tilts down, 0 is level. Set relative=1 for a relative change or relative=0 for an absolute angle. / 云台模式下调整机身俯仰",
             PropertyList({
                 Property("angle", kPropertyTypeInteger, 15, -45, 45),
                 Property("relative", kPropertyTypeInteger, 0, 0, 1),
             }), [](const PropertyList& properties) -> ReturnValue {
                 if (control_mode != 1) {
-                    return std::string("当前是小车模式，俯仰调整仅云台模式有效");
+                    return std::string("Currently in car mode; pitch adjustment only applies in gimbal mode");
                 }
                 int angle = properties["angle"].value<int>();
                 bool relative = properties["relative"].value<int>() != 0;
                 SetGimbalPitch((float)angle, relative);
-                return std::string("云台俯仰已设为 ") + std::to_string((int)gimbal_pitch_target) + "度";
+                return std::string("Gimbal pitch set to ") + std::to_string((int)gimbal_pitch_target) + " degrees";
+            });
+
+        mcp_server.AddTool("self.robot.set_emotion",
+            "Change the facial expression displayed on the robot's round screen. Valid emotions: neutral, happy, laughing, loving, winking, cool, silly, surprised, confused, sad, crying, angry, shocked, sleepy, relaxed, confident, embarrassed, delicious, kiss.",
+            PropertyList({
+                Property("emotion", kPropertyTypeString)
+            }), [this](const PropertyList& properties) -> ReturnValue {
+                auto emotion = properties["emotion"].value<std::string>();
+                if (display_) {
+                    display_->SetEmotion(emotion.c_str());
+                    return std::string("Emotion set to ") + emotion;
+                }
+                return std::string("Display not available");
+            });
+
+        mcp_server.AddTool("self.robot.stop",
+            "Stop robot movement immediately. Optionally set estop=true to engage motor emergency stop or estop=false to clear emergency stop.",
+            PropertyList({
+                Property("estop", kPropertyTypeBoolean, false)
+            }), [](const PropertyList& properties) -> ReturnValue {
+                bool estop = properties["estop"].value<bool>();
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_WEB);
+                HoverSetHeadSweep(false);
+                HoverSetEStop(estop);
+                return estop ? std::string("Emergency stop engaged") : std::string("Robot stopped");
+            });
+
+        mcp_server.AddTool("self.robot.play_sound",
+            "Play an onboard robot sound effect. Valid sounds: 'startup' (Bubble Bot), 'chime' (Quantum Spark), 'success', 'popup'.",
+            PropertyList({
+                Property("sound", kPropertyTypeString, std::string("startup"))
+            }), [](const PropertyList& properties) -> ReturnValue {
+                auto sound = properties["sound"].value<std::string>();
+                auto& app = Application::GetInstance();
+                if (sound == "startup" || sound == "bubble") {
+                    app.PlaySound(STARTUP_SOUND);
+                } else if (sound == "chime" || sound == "hi") {
+                    app.PlaySound(Lang::Sounds::OGG_HI());
+                } else if (sound == "popup") {
+                    app.PlaySound(Lang::Sounds::OGG_POPUP());
+                } else {
+                    app.PlaySound(Lang::Sounds::OGG_SUCCESS());
+                }
+                return std::string("Played sound: ") + sound;
             });
 
         mcp_server.AddTool("self.status.battery",
-            "查询当前电池电量,返回剩余电量百分比",
+            "Query the robot's current battery percentage and voltage. / 查询当前电池电量",
             PropertyList(std::vector<Property>{}), [this](const PropertyList& properties) -> ReturnValue {
                 int level = 0;
                 bool charging = false, discharging = false;
                 if (GetBatteryLevel(level, charging, discharging)) {
-                    return std::string("当前电池电量 ") + std::to_string(level) + "%"
-                        + (charging ? ", 正在充电" : "");
+                    char buf[96];
+                    snprintf(buf, sizeof(buf), "Battery is at %d%% (%.2fV)%s",
+                             level, servo_voltage, charging ? ", charging" : "");
+                    return std::string(buf);
                 }
-                return std::string("暂未读取到电池电压");
+                return std::string("Battery voltage not yet available");
             });
 
     }
@@ -551,6 +587,18 @@ public:
         cJSON_AddNumberToObject(imu, "yaw", yaw);
         cJSON_AddItemToObject(root, "imu", imu);
 
+        cJSON* hover = cJSON_CreateObject();
+        cJSON_AddStringToObject(hover, "mode", control_mode == 1 ? "gimbal" : "car");
+        cJSON_AddNumberToObject(hover, "head_angle", q_head);
+        cJSON_AddBoolToObject(hover, "estop", HoverIsEStop());
+        int batt_pct = 0;
+        bool chg = false, dis = false;
+        if (GetBatteryLevel(batt_pct, chg, dis)) {
+            cJSON_AddNumberToObject(hover, "battery_pct", batt_pct);
+            cJSON_AddNumberToObject(hover, "voltage", servo_voltage);
+        }
+        cJSON_AddItemToObject(root, "hover", hover);
+
         char* json_str = cJSON_PrintUnformatted(root);
         std::string result(json_str);
         cJSON_free(json_str);
@@ -563,7 +611,7 @@ public:
 
         display_->SetEmotion("launch");
         Application::GetInstance().PlaySound(STARTUP_SOUND);
-        ESP_LOGI(TAG, "Boot animation: launch + engine startup sound");
+        ESP_LOGI(TAG, "Boot animation: launch + startup sound");
     }
 
     virtual void OnInitializationComplete() override {
@@ -626,9 +674,9 @@ public:
         return true;
     }
 
-    // Hover 使用引擎声作为成功提示音
+    // OnStartup() already plays Bubble Bot once on boot; skip duplicate activation sound
     virtual std::string_view GetSuccessSound() override {
-        return THROTTLE_SOUND;
+        return {};
     }
 
     virtual std::string GetBoardDescription() override {
