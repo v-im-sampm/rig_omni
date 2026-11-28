@@ -40,7 +40,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "audio/wake_words" "protocols")
 
 # Add board common files
 list(APPEND SOURCES
@@ -169,6 +169,11 @@ else()
 endif()
 
 # Auto Select Additional Sources
+set(WAKE_WORD_EMBED_FILES "")
+if (CONFIG_USE_MICRO_WAKE_WORD)
+    list(APPEND SOURCES "audio/wake_words/micro_wake_word.cc")
+    list(APPEND WAKE_WORD_EMBED_FILES "${CMAKE_CURRENT_SOURCE_DIR}/audio/wake_words/models/hey_kira_jiya.tflite")
+endif ()
 if (CONFIG_USE_WYOMING_PROTOCOL)
     list(APPEND SOURCES "protocols/wyoming_protocol.cc")
 endif ()
@@ -251,7 +256,7 @@ if(CONFIG_IDF_TARGET_ESP32S3)
 endif()
 
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${ALL_LANG_SOUNDS} ${COMMON_SOUNDS} ${BOARD_EMBED_FILES}
+                    EMBED_FILES ${ALL_LANG_SOUNDS} ${COMMON_SOUNDS} ${BOARD_EMBED_FILES} ${WAKE_WORD_EMBED_FILES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES

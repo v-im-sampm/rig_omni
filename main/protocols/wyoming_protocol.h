@@ -18,6 +18,7 @@ public:
     enum class WakeMode : int {
         kManualTrigger = 0,  // Button/web trigger only (starts pipeline at ASR)
         kHaWakeWord = 1,     // Continuous mic streaming to HA microWakeWord/openWakeWord (starts pipeline at WAKE)
+        kLocalWakeWord = 2,  // On-device microWakeWord detection (starts pipeline at ASR on local trigger)
     };
 
     struct StatusSnapshot {
@@ -27,7 +28,11 @@ public:
         bool streaming_mic = false;
         bool receiving_tts = false;
         int port = 10700;
+#if CONFIG_USE_MICRO_WAKE_WORD
+        WakeMode wake_mode = WakeMode::kLocalWakeWord;
+#else
         WakeMode wake_mode = WakeMode::kHaWakeWord;
+#endif
         std::string name;
         std::string area;
         std::string hostname;
@@ -64,6 +69,7 @@ public:
     bool IsSatelliteRunning() const { return satellite_running_.load(); }
     bool UpdateConfig(const std::string& name, const std::string& area, int port, WakeMode wake_mode);
     void TriggerListen();
+    void NotifyLocalWakeWord(const std::string& wake_word);
 
 private:
     struct ClientSlot {
@@ -97,6 +103,7 @@ private:
     void SendPlayed(int fd);
     void StartPipelineLocked(bool ha_wake_mode);
     void CheckTtsPlaybackComplete();
+    void CheckPendingPipelineRestart();
 
     // Helpers
     void EmitSyntheticJson(const char* json_str);
@@ -109,7 +116,11 @@ private:
     std::string area_;
     std::string hostname_;
     int port_ = 10700;
+#if CONFIG_USE_MICRO_WAKE_WORD
+    std::atomic<WakeMode> wake_mode_{WakeMode::kLocalWakeWord};
+#else
     std::atomic<WakeMode> wake_mode_{WakeMode::kHaWakeWord};
+#endif
 
     // Runtime status (protected by status_mutex_)
     mutable std::mutex status_mutex_;
@@ -132,6 +143,7 @@ private:
     std::atomic<bool> receiving_tts_{false};
     std::atomic<bool> waiting_for_playback_done_{false};
     int64_t tts_stop_time_us_ = 0;
+    std::atomic<int64_t> pending_pipeline_restart_us_{0};
 
     // Audio format tracking
     int tts_sample_rate_ = 22050;

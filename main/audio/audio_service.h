@@ -23,6 +23,9 @@
 #include "processors/audio_debugger.h"
 #include "protocol.h"
 #include "ogg_demuxer.h"
+#if CONFIG_USE_MICRO_WAKE_WORD
+#include "wake_words/micro_wake_word.h"
+#endif
 
 /*
  * There are two types of audio data flow:
@@ -48,6 +51,7 @@
 #define AUDIO_POWER_CHECK_INTERVAL_MS 1000
 
 #define AS_EVENT_AUDIO_TESTING_RUNNING      (1 << 0)
+#define AS_EVENT_WAKE_WORD_RUNNING          (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING    (1 << 2)
 #define AS_EVENT_PLAYBACK_NOT_EMPTY         (1 << 3)
 
@@ -76,6 +80,7 @@
 
 struct AudioServiceCallbacks {
     std::function<void(void)> on_send_queue_available;
+    std::function<void(const std::string&)> on_wake_word_detected;
     std::function<void(bool)> on_vad_change;
     std::function<void(void)> on_audio_testing_queue_full;
 };
@@ -115,10 +120,16 @@ public:
     void SetRawPcmMode(bool enable) { raw_pcm_mode_ = enable; }
     bool IsRawPcmMode() const { return raw_pcm_mode_; }
     bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
+    bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
 
+    void EnableWakeWordDetection(bool enable);
     void EnableVoiceProcessing(bool enable);
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
+
+#if CONFIG_USE_MICRO_WAKE_WORD
+    MicroWakeWord* GetMicroWakeWord() { return wake_word_.get(); }
+#endif
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
@@ -133,6 +144,11 @@ private:
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioProcessor> audio_processor_;
     std::unique_ptr<AudioDebugger> audio_debugger_;
+#if CONFIG_USE_MICRO_WAKE_WORD
+    std::unique_ptr<MicroWakeWord> wake_word_;
+    bool wake_word_initialized_ = false;
+    bool wake_word_was_muted_by_playback_ = false;
+#endif
     void* opus_encoder_ = nullptr;
     void* opus_decoder_ = nullptr;
     std::mutex decoder_mutex_;

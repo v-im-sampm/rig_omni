@@ -2,6 +2,7 @@
 #include "em3.h"
 #include "lulu_ble.h"
 #include "imu.h"
+#include <atomic>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,10 +84,12 @@ float lp_vel = 0.7f;
 uint8_t isIMUInit = 0;
 
 static HoverTuningConfig g_tuning = {};
-static volatile bool g_estop = false;
-static volatile bool g_head_sweep = false;
+static std::atomic<bool> g_estop{false};
+static std::atomic<bool> g_head_sweep{false};
 static int64_t g_head_sweep_start_us = 0;
 static uint8_t g_last_head_torque = 1;
+static std::atomic<int> g_estop_head_disable_retries{0};
+static std::atomic<bool> g_estop_resume_sync{false};
 
 // Multi-source drive arbitration (Web UI & ESP-NOW)
 struct DriveSlot {
@@ -95,6 +98,7 @@ struct DriveSlot {
     int64_t updated_us = 0;
     bool active = false;
 };
+static portMUX_TYPE g_drive_mux = portMUX_INITIALIZER_UNLOCKED;
 static DriveSlot g_drive_slots[2];
 static float g_smoothed_vx = 0.0f;
 static float g_smoothed_vyaw = 0.0f;
@@ -300,24 +304,43 @@ void HoverTuningResetDefaults(bool save_to_nvs) {
 }
 
 void HoverSetEStop(bool estop) {
-    g_estop = estop;
+    const bool was_estop = g_estop.exchange(estop, std::memory_order_acq_rel);
     if (estop) {
+        portENTER_CRITICAL(&g_drive_mux);
+        for (int i = 0; i < 2; ++i) {
+            g_drive_slots[i].vx = 0.0f;
+            g_drive_slots[i].vyaw = 0.0f;
+            g_drive_slots[i].active = false;
+        }
+        portEXIT_CRITICAL(&g_drive_mux);
+
         robot_state = 0;
         vx = 0.0f;
         vyaw = 0.0f;
         g_smoothed_vx = 0.0f;
         g_smoothed_vyaw = 0.0f;
+        g_was_driving = false;
         tor1 = 0.0f;
         tor2 = 0.0f;
-        g_head_sweep = false;
+        active_balance_u = 0.0f;
+        yaw_u = 0.0f;
+        pid_pos.fpSumE = 0.0f;
+        pid_vel.fpSumE = 0.0f;
+        pid_pit.fpSumE = 0.0f;
+        gimbal_pitch_latched = false;
+        g_head_sweep.store(false, std::memory_order_release);
+        // Send EM3 torque-disable multiple cycles to guarantee shutdown on half-duplex bus
+        g_estop_head_disable_retries.store(3, std::memory_order_release);
         ESP_LOGW(ROBOT_TAG, "EMERGENCY STOP ACTIVATED");
-    } else {
+    } else if (was_estop) {
+        g_estop_head_disable_retries.store(0, std::memory_order_release);
+        g_estop_resume_sync.store(true, std::memory_order_release);
         ESP_LOGW(ROBOT_TAG, "Emergency stop cleared");
     }
 }
 
 bool HoverIsEStop() {
-    return g_estop;
+    return g_estop.load(std::memory_order_acquire);
 }
 
 void HoverCapturePitchZero() {
@@ -329,28 +352,42 @@ void HoverCapturePitchZero() {
 
 void HoverSetDriveCommand(int source, float cmd_vx, float cmd_vyaw) {
     if (source < 0 || source >= 2) return;
-    g_drive_slots[source].vx = Clip(cmd_vx, -g_tuning.max_drive_vx, g_tuning.max_drive_vx);
-    g_drive_slots[source].vyaw = Clip(cmd_vyaw, -g_tuning.max_drive_vyaw, g_tuning.max_drive_vyaw);
-    g_drive_slots[source].updated_us = esp_timer_get_time();
+    if (g_estop.load(std::memory_order_acquire)) {
+        HoverClearDriveCommand(source);
+        return;
+    }
+    const float clipped_vx = Clip(cmd_vx, -g_tuning.max_drive_vx, g_tuning.max_drive_vx);
+    const float clipped_vyaw = Clip(cmd_vyaw, -g_tuning.max_drive_vyaw, g_tuning.max_drive_vyaw);
+    const int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&g_drive_mux);
+    g_drive_slots[source].vx = clipped_vx;
+    g_drive_slots[source].vyaw = clipped_vyaw;
+    g_drive_slots[source].updated_us = now_us;
     g_drive_slots[source].active = true;
+    portEXIT_CRITICAL(&g_drive_mux);
 }
 
 void HoverClearDriveCommand(int source) {
     if (source < 0 || source >= 2) return;
+    portENTER_CRITICAL(&g_drive_mux);
     g_drive_slots[source].vx = 0.0f;
     g_drive_slots[source].vyaw = 0.0f;
     g_drive_slots[source].active = false;
+    portEXIT_CRITICAL(&g_drive_mux);
 }
 
 void HoverSetHeadSweep(bool enable) {
-    g_head_sweep = enable;
+    if (enable && g_estop.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_head_sweep.store(enable, std::memory_order_release);
     if (enable) {
         g_head_sweep_start_us = esp_timer_get_time();
     }
 }
 
 bool HoverIsHeadSweepActive() {
-    return g_head_sweep;
+    return g_head_sweep.load(std::memory_order_acquire);
 }
 
 void InitializeController() {
@@ -388,11 +425,21 @@ bool SetGimbalPitch(float angle, bool relative) {
 }
 
 static void update_drive_inputs(float dt_sec, int64_t now_us) {
+    if (g_estop.load(std::memory_order_acquire)) {
+        vx = 0.0f;
+        vyaw = 0.0f;
+        g_smoothed_vx = 0.0f;
+        g_smoothed_vyaw = 0.0f;
+        g_was_driving = false;
+        return;
+    }
+
     // Priority: active ESP-NOW overrides Web UI; deadman clears stale sources
     float req_vx = 0.0f;
     float req_vyaw = 0.0f;
     bool any_remote = false;
 
+    portENTER_CRITICAL(&g_drive_mux);
     for (int src = HOVER_DRIVE_SRC_ESPNOW; src >= HOVER_DRIVE_SRC_WEB; --src) {
         if (g_drive_slots[src].active) {
             if (now_us - g_drive_slots[src].updated_us > kDriveTimeoutUs) {
@@ -407,6 +454,7 @@ static void update_drive_inputs(float dt_sec, int64_t now_us) {
             }
         }
     }
+    portEXIT_CRITICAL(&g_drive_mux);
 
     if (any_remote) {
         vx = req_vx;
@@ -476,7 +524,8 @@ void update_state() {
     static int64_t upright_since_us = 0;
     static int64_t pick_up_count = 0;
 
-    if (!isIMUInit || g_estop) {
+    const bool estop_now = g_estop.load(std::memory_order_acquire);
+    if (!isIMUInit || estop_now) {
         robot_state = 0;
         fall_since_us = 0;
         upright_since_us = 0;
@@ -519,15 +568,27 @@ void robot_control() {
     dt_sec = Clip(dt_sec, 0.001f, 0.05f);
     g_last_ctrl_us = now_us;
 
+    const bool estop_now = g_estop.load(std::memory_order_acquire);
+    if (!estop_now && g_estop_resume_sync.exchange(false, std::memory_order_acq_rel)) {
+        // Sync targets to current physical pose so clearing E-Stop never jerks
+        const float clamped_head = Clip(q_head, g_tuning.head_min_deg, g_tuning.head_max_deg);
+        target_head_pos = clamped_head;
+        filtered_head_pos = clamped_head;
+        stable_pos = wheel_x;
+        stable_yaw = yaw - q_head;
+        gimbal_pitch_latched = false;
+    }
+
     update_state();
     update_drive_inputs(dt_sec, now_us);
 
     float temp_u = 0.0f;
 
-    if (g_estop) {
+    if (estop_now) {
         tor1 = 0.0f;
         tor2 = 0.0f;
         active_balance_u = 0.0f;
+        yaw_u = 0.0f;
     } else if (control_mode == 1) {
         // Gimbal mode: right wheel PD tracks pitch, left wheel 8-detent knob
         if (isIMUInit && !gimbal_pitch_latched) {
@@ -615,30 +676,41 @@ void robot_control() {
     }
 
     // Head movement sweep test, clamping, auto-look, smoothing & slew-rate limiting
-    if (g_head_sweep) {
-        float t = static_cast<float>(now_us - g_head_sweep_start_us) * 1e-6f;
-        float amp = fminf(fabsf(g_tuning.head_min_deg), fabsf(g_tuning.head_max_deg)) * 0.8f;
-        target_head_pos = amp * sinf(2.0f * PI * 0.35f * t);
+    if (!estop_now) {
+        if (g_head_sweep.load(std::memory_order_acquire)) {
+            float t = static_cast<float>(now_us - g_head_sweep_start_us) * 1e-6f;
+            float amp = fminf(fabsf(g_tuning.head_min_deg), fabsf(g_tuning.head_max_deg)) * 0.8f;
+            target_head_pos = amp * sinf(2.0f * PI * 0.35f * t);
+        }
+
+        float cmd_head = target_head_pos;
+        if (control_mode == 0 && fabsf(g_tuning.head_turn_look_gain) > 0.001f) {
+            cmd_head += g_tuning.head_turn_look_gain * g_smoothed_vyaw;
+        }
+        cmd_head = Clip(cmd_head, g_tuning.head_min_deg, g_tuning.head_max_deg);
+
+        // Slew-rate + exponential filter for smooth head motion
+        float desired = filtered_head_pos + g_tuning.head_smooth_alpha * (cmd_head - filtered_head_pos);
+        float max_step = g_tuning.head_max_dps * dt_sec;
+        float delta = Clip(desired - filtered_head_pos, -max_step, max_step);
+        filtered_head_pos = Clip(filtered_head_pos + delta, g_tuning.head_min_deg, g_tuning.head_max_deg);
+    } else {
+        filtered_head_pos = Clip(q_head, g_tuning.head_min_deg, g_tuning.head_max_deg);
     }
 
-    float cmd_head = target_head_pos;
-    if (control_mode == 0 && fabsf(g_tuning.head_turn_look_gain) > 0.001f) {
-        cmd_head += g_tuning.head_turn_look_gain * g_smoothed_vyaw;
-    }
-    cmd_head = Clip(cmd_head, g_tuning.head_min_deg, g_tuning.head_max_deg);
-
-    // Slew-rate + exponential filter for smooth head motion
-    float desired = filtered_head_pos + g_tuning.head_smooth_alpha * (cmd_head - filtered_head_pos);
-    float max_step = g_tuning.head_max_dps * dt_sec;
-    float delta = Clip(desired - filtered_head_pos, -max_step, max_step);
-    filtered_head_pos = Clip(filtered_head_pos + delta, g_tuning.head_min_deg, g_tuning.head_max_deg);
-
-    if (g_tuning.head_torque_enable != g_last_head_torque) {
-        em3_enable(3, g_tuning.head_torque_enable ? 1 : 0);
-        g_last_head_torque = g_tuning.head_torque_enable;
+    const uint8_t desired_head_torque = (g_tuning.head_torque_enable && !estop_now) ? 1 : 0;
+    if (desired_head_torque != g_last_head_torque) {
+        em3_enable(3, desired_head_torque);
+        g_last_head_torque = desired_head_torque;
+    } else if (estop_now) {
+        int retries = g_estop_head_disable_retries.load(std::memory_order_relaxed);
+        if (retries > 0) {
+            em3_enable(3, 0);
+            g_estop_head_disable_retries.store(retries - 1, std::memory_order_relaxed);
+        }
     }
 
-    if (g_tuning.head_torque_enable && !g_estop) {
+    if (desired_head_torque) {
         const float dir = g_tuning.head_invert ? 1.0f : -1.0f;
         const float raw_f = g_tuning.head_center_raw + dir * filtered_head_pos * g_tuning.head_ticks_per_deg;
         const short raw_pos = static_cast<short>(Clip(raw_f, 500.0f, 2500.0f));
@@ -646,7 +718,7 @@ void robot_control() {
     }
     vTaskDelay(pdMS_TO_TICKS(2));
 
-    if (!g_estop && (control_mode == 1 || isIMUInit == 1)) {
+    if (!estop_now && (control_mode == 1 || isIMUInit == 1)) {
         sendWheelTor(static_cast<short>(tor1), static_cast<short>(tor2));
     } else {
         sendWheelTor(0, 0);

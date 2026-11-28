@@ -127,8 +127,8 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="param-list">
         <div class="param">
           <label>Head Angle (&deg;)</label>
-          <input type="range" id="qHeadSlider" min="-75" max="75" step="1" value="0" oninput="setHeadLive(this.value)">
-          <input type="number" id="qHeadNum" value="0" step="1" onchange="setHeadLive(this.value)">
+          <input type="range" id="qHeadSlider" min="-75" max="75" step="1" value="0" oninput="setHeadLive(this.value)" onchange="setHeadLive(this.value);this.blur()" onpointerup="this.blur()">
+          <input type="number" id="qHeadNum" value="0" step="1" onchange="setHeadLive(this.value);this.blur()">
         </div>
         <div class="btn-row">
           <button class="btn" onclick="setHeadLive(-75)">-75&deg;</button>
@@ -140,8 +140,8 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
         </div>
         <div class="param" style="margin-top:8px;">
           <label>Gimbal Pitch (&deg;)</label>
-          <input type="range" id="qGimbalSlider" min="-45" max="45" step="1" value="0" oninput="setGimbalLive(this.value)">
-          <input type="number" id="qGimbalNum" value="0" step="1" onchange="setGimbalLive(this.value)">
+          <input type="range" id="qGimbalSlider" min="-45" max="45" step="1" value="0" oninput="setGimbalLive(this.value)" onchange="setGimbalLive(this.value);this.blur()" onpointerup="this.blur()">
+          <input type="number" id="qGimbalNum" value="0" step="1" onchange="setGimbalLive(this.value);this.blur()">
         </div>
       </div>
 
@@ -256,8 +256,8 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="param-list" style="margin-top:8px;">
         <div class="param">
           <label>Target Angle (&deg;)</label>
-          <input type="range" id="hTgtSlider" min="-90" max="90" step="1" value="0" oninput="setHeadLive(this.value)">
-          <input type="number" id="hTgtNum" value="0" step="1" onchange="setHeadLive(this.value)">
+          <input type="range" id="hTgtSlider" min="-90" max="90" step="1" value="0" oninput="setHeadLive(this.value)" onchange="setHeadLive(this.value);this.blur()" onpointerup="this.blur()">
+          <input type="number" id="hTgtNum" value="0" step="1" onchange="setHeadLive(this.value);this.blur()">
         </div>
       </div>
       <div class="btn-row" style="justify-content:center;">
@@ -328,12 +328,42 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="field">
         <label>Wake Word Mode</label>
         <select id="wy_wake">
-          <option value="1">Home Assistant Wake Word (microWakeWord / openWakeWord)</option>
+          <option value="2">On-Device microWakeWord (Hey Kira Jiya)</option>
+          <option value="1">Home Assistant Wake Word (Continuous Streaming)</option>
           <option value="0">Manual Trigger Only (Button / Web UI)</option>
         </select>
       </div>
       <div class="btn-row">
         <button class="btn primary" onclick="saveWyoming()">Apply &amp; Save Wyoming Config</button>
+      </div>
+
+      <h3 style="margin-top:14px;">On-Device microWakeWord (TFLite Micro)</h3>
+      <div class="kv"><span>Wake Word Model</span><span class="mono" id="wwName">--</span></div>
+      <div class="kv"><span>Detector State</span><span class="mono" id="wwState">--</span></div>
+      <div class="kv"><span>Detections / Inference</span><span class="mono" id="wwStats">--</span></div>
+      <div class="kv"><span>Tensor Arena (PSRAM)</span><span class="mono" id="wwArena">--</span></div>
+      <div class="kv"><span>Probability (Avg / 2s Peak)</span><span class="mono" id="wwProbText">0% / 0%</span></div>
+      <div class="bar-wrap" style="margin:6px 0 10px 0;position:relative;">
+        <div class="bar-fill" id="wwProbBar" style="left:0;width:0%;"></div>
+        <div id="wwCutoffMark" style="position:absolute;top:0;bottom:0;left:85%;width:2px;background:var(--warn);"></div>
+      </div>
+      <div class="param-list">
+        <div class="param">
+          <label>Probability Cutoff</label>
+          <input type="range" id="ww_cutoff_r" min="0.10" max="0.99" step="0.01" value="0.85" oninput="$('ww_cutoff_n').value=this.value;$('wwCutoffMark').style.left=(this.value*100)+'%'">
+          <input type="number" id="ww_cutoff_n" min="0.10" max="0.99" step="0.01" value="0.85" oninput="$('ww_cutoff_r').value=this.value;$('wwCutoffMark').style.left=(this.value*100)+'%'">
+        </div>
+        <div class="param">
+          <label>Sliding Window (frames)</label>
+          <input type="range" id="ww_win_r" min="1" max="20" step="1" value="5" oninput="$('ww_win_n').value=this.value">
+          <input type="number" id="ww_win_n" min="1" max="20" step="1" value="5" oninput="$('ww_win_r').value=this.value">
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" onclick="saveWakeWord()">Apply &amp; Save Wake Word Tuning</button>
+      </div>
+      <div class="note">
+        Lower the <b>Probability Cutoff</b> if &ldquo;Hey Kira Jiya&rdquo; misses triggers, or raise it / increase <b>Sliding Window</b> if you get false wakes. Runs 100% locally on ESP32-S3 with zero idle Wi-Fi streaming.
       </div>
       <h3>System Info</h3>
       <div class="kv"><span>Wi-Fi SSID / IP</span><span class="mono" id="sysNet">--</span></div>
@@ -393,8 +423,9 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
 
 <script>
 const $=id=>document.getElementById(id);
-let lastStatus=null, lastConfig=null, pollTimer=null, pollMs=100;
-let estopState=false, sweepState=false, activeDrive={vx:0,vyaw:0}, driveTimer=null;
+let lastStatus=null, lastConfig=null, pollTimer=null, pollMs=100, statusInFlight=false;
+let estopState=false, estopLockUntil=0, sweepState=false, activeDrive={vx:0,vyaw:0};
+let liveCtrlInFlight=false, liveCtrlPending=null, liveCtrlAbort=null, liveCtrlTimer=null, lastLiveSendMs=0;
 const scopeData={pitch:[],ref:[],dq:[],u:[],vel:[],head:[]};
 const MAX_PTS=180;
 
@@ -519,7 +550,16 @@ function syncConfigToInputs(cfg){
     $('wy_name').value=cfg.wyoming.name||'RIG Hover';
     $('wy_area').value=cfg.wyoming.area||'';
     $('wy_port').value=cfg.wyoming.port||10700;
-    $('wy_wake').value=(cfg.wyoming.wake_mode!==undefined)?cfg.wyoming.wake_mode:1;
+    $('wy_wake').value=(cfg.wyoming.wake_mode!==undefined)?cfg.wyoming.wake_mode:2;
+  }
+  if(cfg.wake_word){
+    const c=cfg.wake_word.cutoff!==undefined?cfg.wake_word.cutoff:0.85;
+    const w=cfg.wake_word.window!==undefined?cfg.wake_word.window:5;
+    if(document.activeElement!==$('ww_cutoff_r')) $('ww_cutoff_r').value=c.toFixed(2);
+    if(document.activeElement!==$('ww_cutoff_n')) $('ww_cutoff_n').value=c.toFixed(2);
+    if(document.activeElement!==$('ww_win_r')) $('ww_win_r').value=w;
+    if(document.activeElement!==$('ww_win_n')) $('ww_win_n').value=w;
+    $('wwCutoffMark').style.left=(c*100)+'%';
   }
   if(cfg.espnow){
     $('rc_enabled').checked=!!cfg.espnow.enabled;
@@ -579,26 +619,111 @@ function importJson(inp){
   rd.readAsText(f); inp.value='';
 }
 
-async function sendCtrl(payload){
+async function fetchWithTimeout(url,opts={},ms=2500){
+  const ac=new AbortController();
+  const tm=setTimeout(()=>ac.abort(),ms);
   try{
-    await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    return await fetch(url,{...opts,signal:ac.signal});
+  }finally{clearTimeout(tm);}
+}
+
+async function sendCtrl(payload,timeoutMs=2500){
+  try{
+    const r=await fetchWithTimeout('/api/control',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+    },timeoutMs);
+    if(!r.ok) return null;
+    try{return await r.json();}catch(e){return {ok:true};}
+  }catch(e){return null;}
+}
+
+// Single-flight coalescing sender for continuous slider / joystick controls
+function queueLiveCtrl(patch){
+  liveCtrlPending=Object.assign(liveCtrlPending||{},patch);
+  if(liveCtrlInFlight||liveCtrlTimer) return;
+  const wait=Math.max(0,40-(Date.now()-lastLiveSendMs));
+  if(wait>0){
+    liveCtrlTimer=setTimeout(()=>{liveCtrlTimer=null;flushLiveCtrl();},wait);
+  }else{
+    flushLiveCtrl();
+  }
+}
+
+async function flushLiveCtrl(){
+  if(liveCtrlInFlight||!liveCtrlPending) return;
+  const payload=liveCtrlPending;
+  liveCtrlPending=null;
+  liveCtrlInFlight=true;
+  lastLiveSendMs=Date.now();
+  const ac=new AbortController();
+  liveCtrlAbort=ac;
+  const tm=setTimeout(()=>ac.abort(),2500);
+  try{
+    await fetch('/api/control',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload),signal:ac.signal
+    });
   }catch(e){}
+  finally{
+    clearTimeout(tm);
+    if(liveCtrlAbort===ac) liveCtrlAbort=null;
+    liveCtrlInFlight=false;
+    if(liveCtrlPending&&!liveCtrlTimer){
+      const wait=Math.max(0,40-(Date.now()-lastLiveSendMs));
+      liveCtrlTimer=setTimeout(()=>{liveCtrlTimer=null;flushLiveCtrl();},wait);
+    }
+  }
 }
-function toggleEstop(){
-  estopState=!estopState;
-  sendCtrl({estop:estopState});
-  toast(estopState?'E-STOP ENGAGED':'E-STOP cleared');
+
+function updateEstopUi(active){
+  estopState=!!active;
+  $('estopBtn').className='estop-btn'+(estopState?' active':'');
+  $('estopBtn').textContent=estopState?'E-STOP ACTIVE (CLICK TO CLEAR)':'E-STOP';
+  if(estopState){
+    const bs=$('bState');
+    bs.textContent='E-STOP'; bs.className='badge danger';
+  }
 }
+
+async function toggleEstop(){
+  const next=!estopState;
+  estopLockUntil=Date.now()+1000;
+  if(next){
+    // Cancel any active drive/head streams immediately before sending E-STOP
+    keysDown.clear();
+    joyDragging=false; joyX=0; joyY=0; drawJoy();
+    activeDrive={vx:0,vyaw:0};
+    $('drvReadout').textContent='vx:0 vyaw:0';
+    liveCtrlPending=null;
+    if(liveCtrlTimer){clearTimeout(liveCtrlTimer);liveCtrlTimer=null;}
+    if(liveCtrlAbort){try{liveCtrlAbort.abort();}catch(e){}}
+  }
+  updateEstopUi(next);
+  let res=await sendCtrl({estop:next,stop:true},2500);
+  if(!res){res=await sendCtrl({estop:next,stop:true},2500);}
+  if(res&&res.ok){
+    if(typeof res.estop==='boolean') updateEstopUi(res.estop);
+    toast(estopState?'E-STOP ENGAGED — motors shut down':'E-STOP cleared');
+  }else{
+    toast('E-STOP request failed — check robot connection!');
+  }
+}
+
 function setHeadLive(val){
-  const v=parseFloat(val);
+  let v=parseFloat(val);
+  if(Number.isNaN(v)) return;
+  const mn=parseFloat($('qHeadSlider').min);
+  const mx=parseFloat($('qHeadSlider').max);
+  if(!Number.isNaN(mn)&&!Number.isNaN(mx)) v=Math.max(mn,Math.min(mx,v));
   $('qHeadSlider').value=v; $('qHeadNum').value=v;
   $('hTgtSlider').value=v; $('hTgtNum').value=v;
-  sendCtrl({head:v});
+  queueLiveCtrl({head:v});
 }
 function setGimbalLive(val){
   const v=parseFloat(val);
+  if(Number.isNaN(v)) return;
   $('qGimbalSlider').value=v; $('qGimbalNum').value=v;
-  sendCtrl({gimbal_pitch:v});
+  queueLiveCtrl({gimbal_pitch:v});
 }
 function toggleSweep(){
   sweepState=!sweepState;
@@ -610,9 +735,16 @@ async function saveWyoming(){
     name:$('wy_name').value.trim()||'RIG Hover',
     area:$('wy_area').value.trim(),
     port:parseInt($('wy_port').value)||10700,
-    wake_mode:Number.isNaN(parseInt($('wy_wake').value))?1:parseInt($('wy_wake').value)
+    wake_mode:Number.isNaN(parseInt($('wy_wake').value))?2:parseInt($('wy_wake').value)
   });
   toast('Wyoming settings saved');
+}
+async function saveWakeWord(){
+  await patchCfg('wake_word',{
+    cutoff:parseFloat($('ww_cutoff_n').value)||0.85,
+    window:parseInt($('ww_win_n').value)||5
+  });
+  toast('Wake word tuning saved');
 }
 async function saveEspNow(){
   await patchCfg('espnow',{
@@ -657,22 +789,36 @@ function updateJoyFromEvent(e){
   const maxVy=lastConfig&&lastConfig.drive?lastConfig.drive.max_drive_vyaw:120;
   activeDrive={vx:dy*maxVx, vyaw:-dx*maxVy};
   $('drvReadout').textContent=`vx:${activeDrive.vx.toFixed(0)} vyaw:${activeDrive.vyaw.toFixed(0)}`;
-  sendCtrl({drive:activeDrive});
+  queueLiveCtrl({drive:activeDrive});
 }
 function releaseJoy(){
   joyDragging=false; joyX=0; joyY=0; drawJoy();
   activeDrive={vx:0,vyaw:0};
   $('drvReadout').textContent='vx:0 vyaw:0';
+  if(liveCtrlPending) delete liveCtrlPending.drive;
   sendCtrl({stop:true});
 }
-joyCv.addEventListener('pointerdown',e=>{joyCv.setPointerCapture(e.pointerId);joyDragging=true;updateJoyFromEvent(e);});
+joyCv.addEventListener('pointerdown',e=>{
+  if(document.activeElement&&document.activeElement.blur) document.activeElement.blur();
+  joyCv.setPointerCapture(e.pointerId);joyDragging=true;updateJoyFromEvent(e);
+});
 joyCv.addEventListener('pointermove',e=>{if(joyDragging)updateJoyFromEvent(e);});
 joyCv.addEventListener('pointerup',releaseJoy);
 joyCv.addEventListener('pointercancel',releaseJoy);
-setInterval(()=>{if(joyDragging||keysDown.size>0)sendCtrl({drive:activeDrive});},120);
+setInterval(()=>{if(joyDragging||keysDown.size>0)queueLiveCtrl({drive:activeDrive});},120);
 
 // Keyboard driving
 const keysDown=new Set();
+function isTextEntryFocused(){
+  const ae=document.activeElement;
+  if(!ae) return false;
+  if(ae.tagName==='TEXTAREA'||ae.tagName==='SELECT') return true;
+  if(ae.tagName==='INPUT'){
+    const t=(ae.type||'text').toLowerCase();
+    return !['range','checkbox','radio','button','submit'].includes(t);
+  }
+  return false;
+}
 function computeKeyDrive(){
   let y=0,x=0;
   if(keysDown.has('KeyW')||keysDown.has('ArrowUp')) y+=1;
@@ -684,18 +830,32 @@ function computeKeyDrive(){
   const maxVy=lastConfig&&lastConfig.drive?lastConfig.drive.max_drive_vyaw:120;
   activeDrive={vx:y*maxVx*0.75, vyaw:-x*maxVy*0.75};
   $('drvReadout').textContent=`vx:${activeDrive.vx.toFixed(0)} vyaw:${activeDrive.vyaw.toFixed(0)}`;
-  if(y===0&&x===0) sendCtrl({stop:true}); else sendCtrl({drive:activeDrive});
+  if(y===0&&x===0){
+    if(liveCtrlPending) delete liveCtrlPending.drive;
+    sendCtrl({stop:true});
+  }else{
+    queueLiveCtrl({drive:activeDrive});
+  }
 }
 window.addEventListener('keydown',e=>{
-  if(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+  if(e.code==='Escape'){
+    if(document.activeElement&&document.activeElement.blur) document.activeElement.blur();
+    keysDown.clear(); releaseJoy(); return;
+  }
+  if(isTextEntryFocused()) return;
   if(['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)){
-    e.preventDefault(); if(!keysDown.has(e.code)){keysDown.add(e.code);computeKeyDrive();}
-  }else if(e.code==='KeyQ'){setHeadLive((parseFloat($('qHeadNum').value)||0)+10);}
-  else if(e.code==='KeyE'){setHeadLive((parseFloat($('qHeadNum').value)||0)-10);}
+    e.preventDefault();
+    if(document.activeElement&&document.activeElement.tagName==='INPUT'&&document.activeElement.blur) document.activeElement.blur();
+    if(!keysDown.has(e.code)){keysDown.add(e.code);computeKeyDrive();}
+  }else if(e.code==='KeyQ'){e.preventDefault();setHeadLive((parseFloat($('qHeadNum').value)||0)+10);}
+  else if(e.code==='KeyE'){e.preventDefault();setHeadLive((parseFloat($('qHeadNum').value)||0)-10);}
   else if(e.code==='Space'){e.preventDefault();keysDown.clear();releaseJoy();}
 });
 window.addEventListener('keyup',e=>{
   if(keysDown.delete(e.code)) computeKeyDrive();
+});
+window.addEventListener('blur',()=>{
+  if(keysDown.size>0||joyDragging){keysDown.clear();releaseJoy();}
 });
 
 // Head Gauge drawing
@@ -775,14 +935,17 @@ function renderRcBars(rc){
 }
 
 async function pollStatus(){
+  if(statusInFlight) return;
+  statusInFlight=true;
   try{
-    const r=await fetch('/api/status');
+    const r=await fetchWithTimeout('/api/status',{},2000);
+    if(!r.ok) return;
     const s=await r.json();
     lastStatus=s;
-    estopState=s.state.estop;
+    if(Date.now()>=estopLockUntil){
+      updateEstopUi(s.state.estop);
+    }
     sweepState=s.head.sweep;
-    $('estopBtn').className='estop-btn'+(estopState?' active':'');
-    $('estopBtn').textContent=estopState?'E-STOP ACTIVE (CLICK TO CLEAR)':'E-STOP';
 
     // Top badges
     const bs=$('bState');
@@ -829,6 +992,19 @@ async function pollStatus(){
       $('wyTts').textContent=w.last_response||'--';
       $('wyErr').textContent=w.last_error||'None';
     }
+    if(s.wake_word){
+      const ww=s.wake_word;
+      $('wwName').textContent=ww.name||'--';
+      $('wwState').textContent=ww.running?'Listening':(ww.initialized?'Paused':'Standby (Not Init)');
+      const infMs=(ww.inference_us/1000).toFixed(2);
+      $('wwStats').textContent=`${ww.detections} hits / ${infMs} ms`;
+      $('wwArena').textContent=ww.arena_total?`${(ww.arena_used/1024).toFixed(1)} / ${(ww.arena_total/1024).toFixed(1)} KB`:'--';
+      const pPct=Math.min(100,Math.max(0,ww.prob*100));
+      const pkPct=Math.min(100,Math.max(0,ww.peak*100));
+      $('wwProbText').textContent=`${pPct.toFixed(1)}% / ${pkPct.toFixed(1)}%`;
+      $('wwProbBar').style.width=`${pkPct.toFixed(1)}%`;
+      $('wwProbBar').style.background=(ww.peak>=ww.cutoff)?'var(--ok)':'var(--accent)';
+    }
     if(s.mcp){
       $('mcpUrl').textContent=`http://${s.system.ip}${s.mcp.endpoint}`;
       $('mcpTools').textContent=`${s.mcp.tool_count} tools`;
@@ -852,6 +1028,7 @@ async function pollStatus(){
       renderRcBars(rc);
     }
   }catch(e){}
+  finally{statusInFlight=false;}
 }
 
 function setPollRate(ms){

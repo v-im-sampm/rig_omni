@@ -439,6 +439,7 @@ private:
             if (was_paired_) {
                 HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
                 was_paired_ = false;
+                rc_driving_ = false;
             }
             return;
         }
@@ -447,7 +448,10 @@ private:
         // Staleness watchdog shorter than peer timeout: stop motion during brief dropouts
         uint32_t last_ms = last_ctrl_ms_.load();
         if (last_ms == 0 || (NowMs() - last_ms > kControlStaleMs)) {
-            HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
+            if (rc_driving_) {
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
+                rc_driving_ = false;
+            }
             return;
         }
 
@@ -457,7 +461,10 @@ private:
 
         // Switch 1 is reserved for transmitter menu; transmitter zeroes axes while menu is open
         if (td.switch1 != 0) {
-            HoverSetDriveCommand(HOVER_DRIVE_SRC_ESPNOW, 0.0f, 0.0f);
+            if (rc_driving_) {
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
+                rc_driving_ = false;
+            }
             return;
         }
 
@@ -489,7 +496,10 @@ private:
 
         if (control_mode == 1) {
             // Gimbal mode: LY (or transmitter IMU angleY) controls gimbal pitch; LX (or angleX) controls head
-            HoverSetDriveCommand(HOVER_DRIVE_SRC_ESPNOW, 0.0f, 0.0f);
+            if (rc_driving_) {
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
+                rc_driving_ = false;
+            }
             if (imu_tilt_mode) {
                 float pitch_cmd = Clip(td.angleY * cfg.imu_tilt_gain, -45.0f, 45.0f);
                 SetGimbalPitch(pitch_cmd, false);
@@ -507,10 +517,16 @@ private:
                 }
             }
         } else {
-            // Balancing Car mode
+            // Balancing Car mode: only claim drive priority when sticks leave deadzone so idle RC doesn't block Web UI
             float cmd_vx = drive_norm * tune.max_drive_vx * speed_mult;
             float cmd_vyaw = -turn_norm * tune.max_drive_vyaw * speed_mult;
-            HoverSetDriveCommand(HOVER_DRIVE_SRC_ESPNOW, cmd_vx, cmd_vyaw);
+            if (fabsf(drive_norm) > 0.0f || fabsf(turn_norm) > 0.0f) {
+                HoverSetDriveCommand(HOVER_DRIVE_SRC_ESPNOW, cmd_vx, cmd_vyaw);
+                rc_driving_ = true;
+            } else if (rc_driving_) {
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_ESPNOW);
+                rc_driving_ = false;
+            }
 
             // Head pan via transmitter IMU tilt (when Switch 3 ON) or Left Stick X
             if (imu_tilt_mode) {
@@ -727,6 +743,7 @@ private:
 
     // Edge tracking inside LinkTask
     bool was_paired_ = false;
+    bool rc_driving_ = false;
     bool sw_initialized_ = false;
     bool last_sw2_ = false;
 };

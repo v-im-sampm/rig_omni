@@ -105,6 +105,15 @@ void AudioService::Initialize(AudioCodec* codec) {
         }
     });
 
+#if CONFIG_USE_MICRO_WAKE_WORD
+    wake_word_ = std::make_unique<MicroWakeWord>();
+    wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+        if (callbacks_.on_wake_word_detected) {
+            callbacks_.on_wake_word_detected(wake_word);
+        }
+    });
+#endif
+
     esp_timer_create_args_t audio_power_timer_args = {
         .callback = [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -120,7 +129,7 @@ void AudioService::Initialize(AudioCodec* codec) {
 
 void AudioService::Start() {
     service_stopped_ = false;
-    xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+    xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
@@ -198,7 +207,13 @@ void AudioService::Start() {
 void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
     service_stopped_ = true;
+#if CONFIG_USE_MICRO_WAKE_WORD
+    if (wake_word_) {
+        wake_word_->Stop();
+    }
+#endif
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
+        AS_EVENT_WAKE_WORD_RUNNING |
         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -258,6 +273,7 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 void AudioService::AudioInputTask() {
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
+            AS_EVENT_WAKE_WORD_RUNNING |
             AS_EVENT_AUDIO_PROCESSOR_RUNNING,
             pdFALSE, pdFALSE, portMAX_DELAY);
 
@@ -302,6 +318,26 @@ void AudioService::AudioInputTask() {
                 continue;
             }
         }
+
+#if CONFIG_USE_MICRO_WAKE_WORD
+        /* Feed the on-device microWakeWord detector */
+        if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
+            int samples = 160; // 10ms
+            std::vector<int16_t> data;
+            if (ReadAudioData(data, 16000, samples)) {
+                if (!IsPlaybackEmpty()) {
+                    wake_word_was_muted_by_playback_ = true;
+                } else {
+                    if (wake_word_was_muted_by_playback_) {
+                        wake_word_was_muted_by_playback_ = false;
+                        wake_word_->Reset();
+                    }
+                    wake_word_->Feed(data);
+                }
+                continue;
+            }
+        }
+#endif
 
         ESP_LOGE(TAG, "Should not be here, bits: %lx", bits);
         break;
@@ -628,9 +664,42 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
     return packet;
 }
 
+void AudioService::EnableWakeWordDetection(bool enable) {
+#if CONFIG_USE_MICRO_WAKE_WORD
+    if (!wake_word_) {
+        return;
+    }
+    ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
+    if (enable) {
+        if (!wake_word_initialized_) {
+            if (!wake_word_->Initialize(codec_)) {
+                ESP_LOGE(TAG, "Failed to initialize microWakeWord");
+                return;
+            }
+            wake_word_initialized_ = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+            if (input_resampler_ != nullptr) {
+                esp_ae_rate_cvt_reset(input_resampler_);
+            }
+        }
+        wake_word_was_muted_by_playback_ = false;
+        wake_word_->Start();
+        xEventGroupSetBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+    } else {
+        xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+        wake_word_->Stop();
+    }
+#else
+    (void)enable;
+#endif
+}
+
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
     if (enable) {
+        EnableWakeWordDetection(false);
         if (!audio_processor_initialized_) {
             audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS);
             audio_processor_initialized_ = true;

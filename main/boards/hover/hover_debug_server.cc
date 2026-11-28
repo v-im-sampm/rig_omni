@@ -14,6 +14,9 @@
 #if CONFIG_USE_WYOMING_PROTOCOL
 #include "wyoming_protocol.h"
 #endif
+#if CONFIG_USE_MICRO_WAKE_WORD
+#include "audio/wake_words/micro_wake_word.h"
+#endif
 
 #include <wifi_manager.h>
 #include <esp_heap_caps.h>
@@ -44,34 +47,48 @@ float debug_var[DEBUG_VAR_COUNT] = {0};
 
 static httpd_handle_t server = NULL;
 
-// Helper to read POST body as string safely
-static bool read_body_string(httpd_req_t* req, std::string& out, int max_len = 8192) {
+enum class BodyReadStatus {
+    kOk,
+    kBadRequest,
+    kSocketError,
+};
+
+// Helper to read POST body as string safely without hanging httpd on stalled sockets
+static BodyReadStatus read_body_string(httpd_req_t* req, std::string& out, int max_len = 8192) {
     int total = req->content_len;
     if (total <= 0 || total > max_len) {
-        return false;
+        return BodyReadStatus::kBadRequest;
     }
     out.assign(static_cast<size_t>(total), '\0');
     int received = 0;
+    int timeout_retries = 0;
     while (received < total) {
         int ret = httpd_req_recv(req, out.data() + received, total - received);
         if (ret <= 0) {
             if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
+                if (++timeout_retries <= 1) {
+                    continue;
+                }
+                ESP_LOGW(TAG, "POST body recv timed out (%d/%d bytes)", received, total);
+                return BodyReadStatus::kSocketError;
             }
-            return false;
+            return BodyReadStatus::kSocketError;
         }
         received += ret;
     }
-    return true;
+    return BodyReadStatus::kOk;
 }
 
 // Helper to read POST JSON body safely
-static cJSON* read_json_body(httpd_req_t* req) {
+static BodyReadStatus read_json_body(httpd_req_t* req, cJSON** out_root) {
+    *out_root = nullptr;
     std::string body;
-    if (!read_body_string(req, body, 8192)) {
-        return nullptr;
+    BodyReadStatus st = read_body_string(req, body, 8192);
+    if (st != BodyReadStatus::kOk) {
+        return st;
     }
-    return cJSON_Parse(body.c_str());
+    *out_root = cJSON_Parse(body.c_str());
+    return *out_root ? BodyReadStatus::kOk : BodyReadStatus::kBadRequest;
 }
 
 static esp_err_t send_json(httpd_req_t* req, cJSON* root) {
@@ -167,6 +184,18 @@ static cJSON* build_config_json() {
         cJSON_AddNumberToObject(wj, "port", snap.port);
         cJSON_AddNumberToObject(wj, "wake_mode", static_cast<int>(snap.wake_mode));
         cJSON_AddItemToObject(root, "wyoming", wj);
+    }
+#endif
+
+#if CONFIG_USE_MICRO_WAKE_WORD
+    if (auto* mww = Application::GetInstance().GetAudioService().GetMicroWakeWord()) {
+        auto wsnap = mww->GetStatusSnapshot();
+        cJSON* wwj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(wwj, "enabled", true);
+        cJSON_AddStringToObject(wwj, "name", wsnap.wake_word.c_str());
+        cJSON_AddNumberToObject(wwj, "cutoff", wsnap.probability_cutoff);
+        cJSON_AddNumberToObject(wwj, "window", wsnap.sliding_window_size);
+        cJSON_AddItemToObject(root, "wake_word", wwj);
     }
 #endif
 
@@ -295,6 +324,25 @@ static esp_err_t status_handler(httpd_req_t* req) {
     }
 #endif
 
+#if CONFIG_USE_MICRO_WAKE_WORD
+    if (auto* mww = Application::GetInstance().GetAudioService().GetMicroWakeWord()) {
+        auto wsnap = mww->GetStatusSnapshot();
+        cJSON* wwj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(wwj, "initialized", wsnap.initialized);
+        cJSON_AddBoolToObject(wwj, "running", wsnap.running);
+        cJSON_AddStringToObject(wwj, "name", wsnap.wake_word.c_str());
+        cJSON_AddNumberToObject(wwj, "cutoff", wsnap.probability_cutoff);
+        cJSON_AddNumberToObject(wwj, "window", wsnap.sliding_window_size);
+        cJSON_AddNumberToObject(wwj, "prob", wsnap.last_probability);
+        cJSON_AddNumberToObject(wwj, "peak", wsnap.peak_probability);
+        cJSON_AddNumberToObject(wwj, "detections", wsnap.detection_count);
+        cJSON_AddNumberToObject(wwj, "inference_us", wsnap.last_inference_us);
+        cJSON_AddNumberToObject(wwj, "arena_used", static_cast<double>(wsnap.arena_used_bytes));
+        cJSON_AddNumberToObject(wwj, "arena_total", static_cast<double>(wsnap.arena_total_bytes));
+        cJSON_AddItemToObject(root, "wake_word", wwj);
+    }
+#endif
+
     auto rc = hover_espnow_get_status();
     cJSON* rcj = cJSON_CreateObject();
     cJSON_AddBoolToObject(rcj, "running", hover_espnow_is_running());
@@ -349,8 +397,12 @@ static esp_err_t config_get_handler(httpd_req_t* req) {
 
 // POST /api/config
 static esp_err_t config_post_handler(httpd_req_t* req) {
-    cJSON* root = read_json_body(req);
-    if (!root) {
+    cJSON* root = nullptr;
+    BodyReadStatus bst = read_json_body(req, &root);
+    if (bst == BodyReadStatus::kSocketError) {
+        return ESP_FAIL;
+    }
+    if (bst != BodyReadStatus::kOk || !root) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
         return ESP_OK;
     }
@@ -452,10 +504,34 @@ static esp_err_t config_post_handler(httpd_req_t* req) {
             if (cJSON* it = cJSON_GetObjectItem(wj, "area"); cJSON_IsString(it)) area = it->valuestring;
             if (cJSON* it = cJSON_GetObjectItem(wj, "port"); cJSON_IsNumber(it)) port = it->valueint;
             if (cJSON* it = cJSON_GetObjectItem(wj, "wake_mode"); cJSON_IsNumber(it)) {
-                mode = (it->valueint == 0) ? WyomingProtocol::WakeMode::kManualTrigger
-                                           : WyomingProtocol::WakeMode::kHaWakeWord;
+                if (it->valueint == 0) {
+                    mode = WyomingProtocol::WakeMode::kManualTrigger;
+                } else if (it->valueint == 1) {
+                    mode = WyomingProtocol::WakeMode::kHaWakeWord;
+#if CONFIG_USE_MICRO_WAKE_WORD
+                } else if (it->valueint == 2) {
+                    mode = WyomingProtocol::WakeMode::kLocalWakeWord;
+#endif
+                }
             }
             wy->UpdateConfig(name, area, port, mode);
+        }
+    }
+#endif
+
+#if CONFIG_USE_MICRO_WAKE_WORD
+    if (cJSON* wwj = cJSON_GetObjectItem(root, "wake_word"); cJSON_IsObject(wwj)) {
+        if (auto* mww = Application::GetInstance().GetAudioService().GetMicroWakeWord()) {
+            auto wsnap = mww->GetStatusSnapshot();
+            float cutoff = wsnap.probability_cutoff;
+            int window = wsnap.sliding_window_size;
+            if (cJSON* it = cJSON_GetObjectItem(wwj, "cutoff"); cJSON_IsNumber(it)) {
+                cutoff = static_cast<float>(it->valuedouble);
+            }
+            if (cJSON* it = cJSON_GetObjectItem(wwj, "window"); cJSON_IsNumber(it)) {
+                window = it->valueint;
+            }
+            mww->SetConfig(cutoff, window, true);
         }
     }
 #endif
@@ -497,7 +573,12 @@ static esp_err_t config_save_handler(httpd_req_t* req) {
 // POST /api/config/reset
 static esp_err_t config_reset_handler(httpd_req_t* req) {
     bool save = true;
-    if (cJSON* body = read_json_body(req)) {
+    cJSON* body = nullptr;
+    BodyReadStatus bst = read_json_body(req, &body);
+    if (bst == BodyReadStatus::kSocketError) {
+        return ESP_FAIL;
+    }
+    if (body) {
         if (cJSON* s = cJSON_GetObjectItem(body, "save"); cJSON_IsBool(s)) {
             save = cJSON_IsTrue(s);
         }
@@ -514,8 +595,12 @@ static esp_err_t config_reset_handler(httpd_req_t* req) {
 
 // POST /api/control
 static esp_err_t control_handler(httpd_req_t* req) {
-    cJSON* root = read_json_body(req);
-    if (!root) {
+    cJSON* root = nullptr;
+    BodyReadStatus bst = read_json_body(req, &root);
+    if (bst == BodyReadStatus::kSocketError) {
+        return ESP_FAIL;
+    }
+    if (bst != BodyReadStatus::kOk || !root) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
         return ESP_OK;
     }
@@ -547,11 +632,15 @@ static esp_err_t control_handler(httpd_req_t* req) {
         HoverSetHeadSweep(cJSON_IsTrue(it));
     }
     if (cJSON* it = cJSON_GetObjectItem(root, "move_cm"); cJSON_IsNumber(it)) {
-        stable_pos += static_cast<float>(it->valuedouble) / 100.0f;
+        if (!HoverIsEStop()) {
+            stable_pos += static_cast<float>(it->valuedouble) / 100.0f;
+        }
     }
     if (cJSON* it = cJSON_GetObjectItem(root, "rotate_deg"); cJSON_IsNumber(it)) {
-        stable_yaw += static_cast<float>(it->valuedouble);
-        yaw_ctrl_time = static_cast<float>(esp_timer_get_time() / 1000.0);
+        if (!HoverIsEStop()) {
+            stable_yaw += static_cast<float>(it->valuedouble);
+            yaw_ctrl_time = static_cast<float>(esp_timer_get_time() / 1000.0);
+        }
     }
     if (cJSON* it = cJSON_GetObjectItem(root, "capture_zero"); cJSON_IsTrue(it)) {
         HoverCapturePitchZero();
@@ -601,8 +690,12 @@ static esp_err_t control_handler(httpd_req_t* req) {
     }
 
     cJSON_Delete(root);
+    char resp_buf[48];
+    snprintf(resp_buf, sizeof(resp_buf), "{\"ok\":true,\"estop\":%s}",
+             HoverIsEStop() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, resp_buf);
     return ESP_OK;
 }
 
@@ -688,7 +781,11 @@ static esp_err_t mcp_post_handler(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 
     std::string body;
-    if (!read_body_string(req, body, 16384)) {
+    BodyReadStatus bst = read_body_string(req, body, 16384);
+    if (bst == BodyReadStatus::kSocketError) {
+        return ESP_FAIL;
+    }
+    if (bst != BodyReadStatus::kOk) {
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Empty or oversized request body\"}}");
@@ -750,8 +847,8 @@ void hover_debug_server_start(void) {
     config.max_uri_handlers = 16;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
-    config.recv_wait_timeout = 10;
-    config.send_wait_timeout = 10;
+    config.recv_wait_timeout = 3;
+    config.send_wait_timeout = 3;
 
     esp_err_t ret = httpd_start(&server, &config);
     if (ret != ESP_OK) {

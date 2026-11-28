@@ -126,6 +126,13 @@ void Application::Initialize() {
     callbacks.on_send_queue_available = [this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
     };
+    callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_wake_word_ = wake_word;
+        }
+        xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
+    };
     callbacks.on_vad_change = [this](bool speaking) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
@@ -215,6 +222,7 @@ void Application::Run() {
     const EventBits_t ALL_EVENTS = 
         MAIN_EVENT_SCHEDULE |
         MAIN_EVENT_SEND_AUDIO |
+        MAIN_EVENT_WAKE_WORD_DETECTED |
         MAIN_EVENT_VAD_CHANGE |
         MAIN_EVENT_CLOCK_TICK |
         MAIN_EVENT_ERROR |
@@ -260,6 +268,10 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_STOP_LISTENING) {
             HandleStopListeningEvent();
+        }
+
+        if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
+            HandleWakeWordDetectedEvent();
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
@@ -825,6 +837,44 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
+void Application::HandleWakeWordDetectedEvent() {
+    std::string wake_word;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        wake_word = last_wake_word_;
+    }
+
+    auto state = GetDeviceState();
+    if (state != kDeviceStateIdle) {
+        ESP_LOGD(TAG, "Ignoring wake word '%s' in state %d", wake_word.c_str(), static_cast<int>(state));
+        return;
+    }
+
+    ESP_LOGW(TAG, "On-device wake word triggered: '%s'", wake_word.c_str());
+
+#if CONFIG_USE_WYOMING_PROTOCOL
+    auto* wy = WyomingProtocol::GetActiveInstance();
+    if (!wy || !wy->IsSatelliteRunning()) {
+        // Still give audible/visual feedback so the user can test wake word tuning offline
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) {
+            display->SetEmotion("listen");
+            display->ShowNotification((wake_word + " (HA offline)").c_str(), 2000);
+        }
+        audio_service_.PlaySound(Lang::Sounds::OGG_HI());
+        return;
+    }
+    audio_service_.EnableWakeWordDetection(false);
+    wy->NotifyLocalWakeWord(wake_word);
+    play_popup_on_listening_ = true;
+    HandleToggleChatEvent();
+#else
+    audio_service_.EnableWakeWordDetection(false);
+    play_popup_on_listening_ = true;
+    HandleToggleChatEvent();
+#endif
+}
+
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
@@ -841,14 +891,28 @@ void Application::HandleStateChangedEvent() {
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             audio_service_.EnableVoiceProcessing(false);
+#if CONFIG_USE_MICRO_WAKE_WORD
+            {
+#if CONFIG_USE_WYOMING_PROTOCOL
+                auto* wy = WyomingProtocol::GetActiveInstance();
+                bool want_local_wake = (wy == nullptr) ||
+                                       (wy->GetWakeMode() == WyomingProtocol::WakeMode::kLocalWakeWord);
+                audio_service_.EnableWakeWordDetection(want_local_wake);
+#else
+                audio_service_.EnableWakeWordDetection(true);
+#endif
+            }
+#endif
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING());
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
+            audio_service_.EnableWakeWordDetection(false);
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING());
+            audio_service_.EnableWakeWordDetection(false);
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -879,6 +943,7 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING());
+            audio_service_.EnableWakeWordDetection(false);
 
             // 进入说话状态时，确保激光剑已关闭（防止时序问题导致残留）
             // 说话状态不再强制关激光剑（仅 MCP 手动控制）
@@ -894,6 +959,7 @@ void Application::HandleStateChangedEvent() {
             }
             break;
         case kDeviceStateWifiConfiguring:
+            audio_service_.EnableWakeWordDetection(false);
             audio_service_.EnableVoiceProcessing(false);
             break;
         case kDeviceStateStarting:
@@ -901,6 +967,7 @@ void Application::HandleStateChangedEvent() {
             // 启动/激活状态，显示连接中（使用 wificonfig 表情）
             display->SetStatus(Lang::Strings::CONNECTING());
             display->SetEmotion("wificonfig");
+            audio_service_.EnableWakeWordDetection(false);
             audio_service_.EnableVoiceProcessing(false);
             break;
         default:

@@ -125,6 +125,52 @@ config USE_AUDIO_PROCESSOR
     help
         Requires ESP32 S3 and PSRAM
 
+menu "On-Device Wake Word (microWakeWord)"
+    config USE_MICRO_WAKE_WORD
+        bool "Enable On-Device microWakeWord Detection (TFLite Micro)"
+        default y if BOARD_TYPE_HOVER
+        default n
+        depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM
+        help
+            Run a local quantized microWakeWord TFLite model on-device using
+            esp-micro-speech-features and esp-tflite-micro. When used with
+            Wyoming Satellite, eliminates continuous idle mic streaming over Wi-Fi.
+
+    config MICRO_WAKE_WORD_NAME
+        string "Wake Word Display Name"
+        depends on USE_MICRO_WAKE_WORD
+        default "Hey Kira Jiya"
+        help
+            Friendly name of the embedded microWakeWord model.
+
+    config MICRO_WAKE_WORD_PROBABILITY_CUTOFF
+        int "Default Probability Cutoff (1-99%)"
+        depends on USE_MICRO_WAKE_WORD
+        default 85
+        range 1 99
+        help
+            Sliding-window average probability threshold (percentage, 0.85 = 85)
+            required to trigger wake word detection. Can be tuned at runtime via Web UI.
+
+    config MICRO_WAKE_WORD_SLIDING_WINDOW_SIZE
+        int "Default Sliding Window Size (frames)"
+        depends on USE_MICRO_WAKE_WORD
+        default 5
+        range 1 20
+        help
+            Number of consecutive model inference outputs averaged before comparing
+            against the probability cutoff. Can be tuned at runtime via Web UI.
+
+    config MICRO_WAKE_WORD_TENSOR_ARENA_SIZE
+        int "TFLite Tensor Arena Size (bytes)"
+        depends on USE_MICRO_WAKE_WORD
+        default 60000
+        range 16384 262144
+        help
+            Tensor arena size in bytes (allocated in PSRAM) from the microWakeWord
+            model JSON manifest.
+endmenu
+
 config USE_SERVER_AEC
     bool "Enable Server-Side AEC (Unstable)"
     default n
