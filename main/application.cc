@@ -600,10 +600,12 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+#if !CONFIG_USE_WYOMING_PROTOCOL
                         // 机器说完话，播放结束音效（打断模式下不播放，避免干扰）
                         if (GetAecMode() == kAecOff) {
                             audio_service_.PlaySound(BOARD_SOUND(OVER, OVER));
                         }
+#endif
 #if CONFIG_USE_WYOMING_PROTOCOL
                         auto* wy = WyomingProtocol::GetActiveInstance();
                         if (wy && wy->GetWakeMode() == WyomingProtocol::WakeMode::kHaWakeWord) {
