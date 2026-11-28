@@ -127,6 +127,7 @@ private:
     std::atomic<bool> restart_requested_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> satellite_running_{false};
+    std::atomic<bool> pipeline_active_{false};
     std::atomic<bool> streaming_mic_{false};
     std::atomic<bool> receiving_tts_{false};
     std::atomic<bool> waiting_for_playback_done_{false};

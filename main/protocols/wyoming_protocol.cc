@@ -279,6 +279,7 @@ bool WyomingProtocol::OpenAudioChannel() {
 
 void WyomingProtocol::CloseAudioChannel(bool send_goodbye) {
     int fd = active_fd_.load();
+    pipeline_active_.store(false);
     if (streaming_mic_.exchange(false) && send_goodbye && fd >= 0) {
         cJSON* data = cJSON_CreateObject();
         cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
@@ -302,11 +303,19 @@ void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
     }
 
     const bool ha_wake = (wake_mode_.load() == WakeMode::kHaWakeWord);
+    if (ha_wake && pipeline_active_.load()) {
+        // Home Assistant already restarted the pipeline via restart_on_end=true after 'played'.
+        // Sending a second run-pipeline here cancels HA's restarted pipeline and leaves it deaf.
+        ESP_LOGW(TAG, "Resuming mic stream on existing HA wake-word pipeline");
+        streaming_mic_.store(true);
+        return;
+    }
     StartPipelineLocked(ha_wake);
 }
 
 void WyomingProtocol::SendStopListening() {
     int fd = active_fd_.load();
+    pipeline_active_.store(false);
     if (streaming_mic_.exchange(false) && fd >= 0) {
         cJSON* data = cJSON_CreateObject();
         cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
@@ -375,6 +384,9 @@ void WyomingProtocol::StartPipelineLocked(bool ha_wake_mode) {
     SendEvent(fd, "run-pipeline", pipe);
     cJSON_Delete(pipe);
 
+    ESP_LOGW(TAG, "Starting Wyoming pipeline (start_stage=%s, restart_on_end=%s)",
+             ha_wake_mode ? "wake" : "asr", ha_wake_mode ? "true" : "false");
+
     cJSON* astart = cJSON_CreateObject();
     cJSON_AddNumberToObject(astart, "rate", 16000);
     cJSON_AddNumberToObject(astart, "width", 2);
@@ -383,6 +395,7 @@ void WyomingProtocol::StartPipelineLocked(bool ha_wake_mode) {
     SendEvent(fd, "audio-start", astart);
     cJSON_Delete(astart);
 
+    pipeline_active_.store(ha_wake_mode);
     streaming_mic_ = true;
     SetStateString(ha_wake_mode ? "Streaming (HA Wake)" : "Listening");
 }
@@ -516,6 +529,7 @@ void WyomingProtocol::CloseSlot(ClientSlot& slot) {
     if (was_active) {
         active_fd_.store(-1);
         satellite_running_.store(false);
+        pipeline_active_.store(false);
         streaming_mic_.store(false);
         receiving_tts_.store(false);
         waiting_for_playback_done_.store(false);
@@ -692,30 +706,23 @@ void WyomingProtocol::CheckTtsPlaybackComplete() {
     }
 
     waiting_for_playback_done_.store(false);
-    int fd = active_fd_.load();
-    if (fd >= 0) {
-        SendPlayed(fd);
-    }
-
-    // Tell Application TTS playback ended
-    EmitSyntheticJson("{\"type\":\"tts\",\"state\":\"stop\"}");
-
-    // In HA wake-word mode, HA restarts the pipeline automatically (restart_on_end=true);
-    // resume streaming mic chunks once speaking completes.
-    if (wake_mode_.load() == WakeMode::kHaWakeWord && satellite_running_.load() && fd >= 0) {
-        mic_timestamp_ms_ = 0;
-        cJSON* astart = cJSON_CreateObject();
-        cJSON_AddNumberToObject(astart, "rate", 16000);
-        cJSON_AddNumberToObject(astart, "width", 2);
-        cJSON_AddNumberToObject(astart, "channels", 1);
-        cJSON_AddNumberToObject(astart, "timestamp", 0);
-        SendEvent(fd, "audio-start", astart);
-        cJSON_Delete(astart);
-        streaming_mic_ = true;
-        SetStateString("Streaming (HA Wake)");
+    const bool ha_wake = (wake_mode_.load() == WakeMode::kHaWakeWord && satellite_running_.load());
+    if (ha_wake) {
+        SetStateString("Restarting HA Wake");
     } else {
         SetStateString(satellite_running_.load() ? "Ready" : "Waiting for HA");
     }
+
+    int fd = active_fd_.load();
+    if (fd >= 0) {
+        ESP_LOGW(TAG, "TTS playback complete -> sending 'played' to HA");
+        SendPlayed(fd);
+    }
+
+    // Tell Application TTS playback ended. In HA wake-word mode, Application transitions
+    // Speaking -> Listening, waits for any end chime, re-enables mic processing, and calls
+    // SendStartListening(), which sets streaming_mic_=true without sending a duplicate run-pipeline.
+    EmitSyntheticJson("{\"type\":\"tts\",\"state\":\"stop\"}");
 }
 
 bool WyomingProtocol::ReadExact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
@@ -1069,6 +1076,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
         slot.is_satellite = true;
         active_fd_.store(slot.fd);
         satellite_running_.store(true);
+        pipeline_active_.store(false);
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             peer_ip_ = slot.peer_ip;
@@ -1083,6 +1091,11 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
                 auto& app = Application::GetInstance();
                 if (app.GetDeviceState() == kDeviceStateIdle) {
                     app.ToggleChatState();
+                } else if (app.GetDeviceState() == kDeviceStateListening) {
+                    auto* wy = WyomingProtocol::GetActiveInstance();
+                    if (wy) {
+                        wy->SendStartListening(kListeningModeAutoStop);
+                    }
                 }
             });
         }
@@ -1092,6 +1105,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
     if (type == "pause-satellite") {
         ESP_LOGW(TAG, "Home Assistant paused satellite");
         satellite_running_.store(false);
+        pipeline_active_.store(false);
         streaming_mic_.store(false);
         SetStateString("Paused by HA");
         Application::GetInstance().Schedule([]() {
@@ -1104,11 +1118,22 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
     }
 
     if (type == "detect") {
+        ESP_LOGW(TAG, "HA armed wake-word detection (detect)");
         SetStateString("Wake Listening (HA)");
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->SetEmotion("neutral");
+                }
+            }
+        });
         return true;
     }
 
     if (type == "detection") {
+        ESP_LOGW(TAG, "HA wake-word detected!");
         SetStateString("Wake Word Detected");
         Application::GetInstance().Schedule([]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -1272,22 +1297,39 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
             if (cJSON_IsString(c) && c->valuestring) err_code = c->valuestring;
         }
         ESP_LOGW(TAG, "Wyoming error [%s]: %s", err_code.c_str(), err_text.c_str());
+        const bool ha_wake = (wake_mode_.load() == WakeMode::kHaWakeWord && satellite_running_.load());
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             last_error_ = err_code.empty() ? err_text : (err_code + ": " + err_text);
-            state_str_ = "Ready";
+            state_str_ = ha_wake ? "Restarting HA Wake" : "Ready";
         }
-        streaming_mic_.store(false);
         receiving_tts_.store(false);
         waiting_for_playback_done_.store(false);
-        Application::GetInstance().Schedule([err_text]() {
-            auto& app = Application::GetInstance();
-            app.SetDeviceState(kDeviceStateIdle);
-            auto display = Board::GetInstance().GetDisplay();
-            if (display) {
-                display->ShowNotification(err_text.c_str(), 3000);
-            }
-        });
+        if (ha_wake) {
+            // HA automatically restarts the pipeline on error when restart_on_end=true;
+            // keep listening so future wake words still trigger.
+            streaming_mic_.store(true);
+            Application::GetInstance().Schedule([err_text]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() != kDeviceStateListening) {
+                    app.SetDeviceState(kDeviceStateListening);
+                }
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->ShowNotification(err_text.c_str(), 3000);
+                }
+            });
+        } else {
+            streaming_mic_.store(false);
+            Application::GetInstance().Schedule([err_text]() {
+                auto& app = Application::GetInstance();
+                app.SetDeviceState(kDeviceStateIdle);
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->ShowNotification(err_text.c_str(), 3000);
+                }
+            });
+        }
         return true;
     }
 
