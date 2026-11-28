@@ -569,10 +569,6 @@ public:
     virtual void OnInitializationComplete() override {
         // gpio_set_level(LASER_GPIO, 0);  // 初始化完成，关闭激光
         ESP_LOGI(TAG, "Initialization complete, laser off");
-
-        // 播放开机音效
-        auto& app = Application::GetInstance();
-        app.PlaySound(STARTUP_SOUND);
     }
 
     virtual void OnWifiConfigStart() override {
