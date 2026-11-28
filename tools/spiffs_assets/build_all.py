@@ -3,12 +3,11 @@
 Build multiple spiffs assets partitions with different parameter combinations
 
 This script calls build.py with different combinations of:
-- wakenet_models
 - text_fonts  
 - emoji_collections
 
 And generates assets.bin files with names like:
-wn9_nihaoxiaozhi_tts-font_puhui_common_20_4-emojis_32.bin
+font_puhui_common_20_4-emojis_32.bin
 """
 
 import os
@@ -29,15 +28,11 @@ def get_file_path(base_dir, filename):
     return os.path.join(base_dir, f"{filename}.bin" if not filename.startswith("emojis_") else filename)
 
 
-def build_assets(wakenet_model, text_font, emoji_collection, build_dir, final_dir):
+def build_assets(text_font, emoji_collection, build_dir, final_dir):
     """Build assets.bin using build.py with given parameters"""
     
     # Prepare arguments for build.py
     cmd = [sys.executable, "build.py"]
-    
-    if wakenet_model != "none":
-        wakenet_path = os.path.join("../../managed_components/espressif__esp-sr/model/wakenet_model", wakenet_model)
-        cmd.extend(["--wakenet_model", wakenet_path])
     
     if text_font != "none":
         text_font_path = os.path.join("../../components/78__xiaozhi-fonts/cbin", f"{text_font}.bin")
@@ -47,7 +42,7 @@ def build_assets(wakenet_model, text_font, emoji_collection, build_dir, final_di
         emoji_path = os.path.join("../../components/xiaozhi-fonts/build", emoji_collection)
         cmd.extend(["--emoji_collection", emoji_path])
     
-    print(f"\n正在构建: {wakenet_model}-{text_font}-{emoji_collection}")
+    print(f"\n正在构建: {text_font}-{emoji_collection}")
     print(f"执行命令: {' '.join(cmd)}")
     
     try:
@@ -55,7 +50,7 @@ def build_assets(wakenet_model, text_font, emoji_collection, build_dir, final_di
         result = subprocess.run(cmd, check=True, cwd=os.path.dirname(__file__))
         
         # Generate output filename
-        output_name = f"{wakenet_model}-{text_font}-{emoji_collection}.bin"
+        output_name = f"{text_font}-{emoji_collection}.bin"
         
         # Copy generated assets.bin to final directory with new name
         src_path = os.path.join(build_dir, "assets.bin")
@@ -79,12 +74,6 @@ def build_assets(wakenet_model, text_font, emoji_collection, build_dir, final_di
 
 def main():
     # Configuration
-    wakenet_models = [
-        "none",
-        "wn9_nihaoxiaozhi_tts",
-        "wn9s_nihaoxiaozhi"
-    ]
-    
     text_fonts = [
         "none",
         "font_puhui_common_14_1",
@@ -114,17 +103,16 @@ def main():
     print(f"输出目录: {final_dir}")
     
     # Calculate total combinations
-    total_combinations = len(wakenet_models) * len(text_fonts) * len(emoji_collections)
+    total_combinations = len(text_fonts) * len(emoji_collections)
     
     # Track successful builds
     successful_builds = 0
     
     # Build all combinations with emoji_collections
-    for wakenet_model in wakenet_models:
-        for text_font in text_fonts:
-            for emoji_collection in emoji_collections:
-                if build_assets(wakenet_model, text_font, emoji_collection, build_dir, final_dir):
-                    successful_builds += 1
+    for text_font in text_fonts:
+        for emoji_collection in emoji_collections:
+            if build_assets(text_font, emoji_collection, build_dir, final_dir):
+                successful_builds += 1
     
     print(f"\n构建完成!")
     print(f"成功构建: {successful_builds}/{total_combinations}")

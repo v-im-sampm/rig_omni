@@ -79,6 +79,3 @@ CONFIG_LV_USE_WIN=n
 
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_BUILD_DEMOS=n
-
-# Do not send wake word audio data to server
-CONFIG_SEND_WAKE_WORD_DATA=n

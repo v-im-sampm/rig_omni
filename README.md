@@ -28,7 +28,7 @@ ESP32-S3 · Voice AI · Robot Motion · EAF Animation · TARS Console · MCP Too
 
 RIG-Omni is open-source ESP32-S3 firmware for four robot forms: **Puppy**, a five-servo robot dog; **Hover**, a two-wheel balancing robot; **ARM**, a robotic arm; and **TARS**, an *Interstellar*-inspired walking robot with a landscape console display.
 
-The robots share voice interaction, networking, sensor drivers, and MCP tools, while each board provides its own motion control and interface. Puppy, Hover, and ARM use a 240×240 round display; TARS uses a 320×240 landscape display for logs and telemetry. Wake-word detection runs locally; conversational recognition and speech generation use network services.
+The robots share voice interaction, networking, sensor drivers, and MCP tools, while each board provides its own motion control and interface. Puppy, Hover, and ARM use a 240×240 round display; TARS uses a 320×240 landscape display for logs and telemetry. Wake-word detection is handled via Home Assistant (microWakeWord / openWakeWord) over the Wyoming protocol; conversational recognition and speech generation use network services.
 
 > Mission: Give every robot builder an intuitive, modular, and delightful firmware experience.
 
@@ -38,7 +38,7 @@ The robots share voice interaction, networking, sensor drivers, and MCP tools, w
 
 | Category | Capability |
 | --- | --- |
-| 🧠 Voice AI | Offline wake word, cloud ASR/TTS, VAD, AGC |
+| 🧠 Voice AI | Home Assistant Wyoming (microWakeWord), ASR/TTS, VAD, AGC |
 | 🎭 Display | EAF expressions on round displays; a dedicated dual-column TARS console |
 | 🤖 Motion Control | Servo gait, wheel balance, Hover gimbal mode, ARM calibration and teach mode |
 | 📡 Connectivity | BluFi WiFi provisioning, OTA firmware update, HMAC device activation |
@@ -111,7 +111,7 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 Replace `/dev/ttyUSB0` with your serial port (for example, `/dev/cu.usbmodem…` on macOS). Select the firmware region before building so the provisioning QR code matches the network service you intend to use.
 
-`idf.py build` builds the application and selected board assets. `idf.py flash` writes the configured images. For a fresh device or a board/region change, flash the matching application and assets together. Changing a board-specific `.ogg` updates the application binary; changing EAF animations or packaged wake-word models updates the assets image.
+`idf.py build` builds the application and selected board assets. `idf.py flash` writes the configured images. For a fresh device or a board/region change, flash the matching application and assets together. Changing a board-specific `.ogg` updates the application binary; changing EAF animations updates the assets image.
 
 Versions are maintained in `main/boards/<board>/version.txt`. Check `build/project_description.json` for the version used by a particular build.
 
@@ -140,7 +140,7 @@ TARS regional builds share the same dedicated English voice prompts. Region sele
 ```
 RIG-Omni/
 ├── main/                    # Firmware source
-│   ├── audio/               # Audio codec, wake word, processors
+│   ├── audio/               # Audio codec, service, processors
 │   ├── display/             # LCD driver, EAF emote engine, LVGL
 │   ├── led/                 # LED strip & GPIO LED control
 │   ├── protocols/           # MQTT & WebSocket communication
@@ -192,7 +192,6 @@ Each board has its own:
 - Board setup (`<board>_board.cc`) and pin definitions (`board_config.h`)
 - Motion logic (`robot.cc/h`, `robot_action.cc/h`) and motor adapter (`motor.cc/h`)
 - Display assets (`emoji/`, `240_240/`; TARS uses `320_240/`)
-- Wake word model (`wakenet/`)
 - Debug tools (`hover_debug_server.cc/h` for Hover)
 
 Shared drivers live in `main/boards/common/`. The `motors/` subdirectory contains EM3, SCS009, KP4012, and SCS bus implementations; each board's motor adapter handles its own motor IDs and configuration.
@@ -232,14 +231,12 @@ idf.py menuconfig
 | --- | --- | --- |
 | OTA URL | `xl-api.xgorobot.com` | `xl-api.luwudynamics.ai` |
 | Default Language | zh_CN | en_US |
-| Wake Word | Board models and active ESP-SR settings | Board models + Hey Kira |
 | WiFi Config Animation | Domestic QR code | Overseas QR code |
 
 The region selection automatically configures:
 
 - **OTA URL** — different server endpoints for firmware updates and server address discovery
 - **Default Language** — `zh_CN` for domestic, `en_US` for overseas (users can still switch via MCP)
-- **Wake Word** — overseas enables ESP-SR's built-in "Hey Kira"; packaged models also depend on the board and active ESP-SR configuration
 - **WiFi Config EAF** — different `wificonfig.eaf` animation (with region-specific QR code) is selected at build time
 
 The `wificonfig.eaf` file is auto-generated during build. Each board keeps two source files:

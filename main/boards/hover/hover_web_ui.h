@@ -321,8 +321,8 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="field">
         <label>Wake Word Mode</label>
         <select id="wy_wake">
-          <option value="0">On-Device ESP-SR Wake Word + Button</option>
-          <option value="1">Home Assistant Always-Streaming (openWakeWord)</option>
+          <option value="1">Home Assistant Wake Word (microWakeWord / openWakeWord)</option>
+          <option value="0">Manual Trigger Only (Button / Web UI)</option>
         </select>
       </div>
       <div class="btn-row">
@@ -512,7 +512,7 @@ function syncConfigToInputs(cfg){
     $('wy_name').value=cfg.wyoming.name||'RIG Hover';
     $('wy_area').value=cfg.wyoming.area||'';
     $('wy_port').value=cfg.wyoming.port||10700;
-    $('wy_wake').value=cfg.wyoming.wake_mode||0;
+    $('wy_wake').value=(cfg.wyoming.wake_mode!==undefined)?cfg.wyoming.wake_mode:1;
   }
   if(cfg.espnow){
     $('rc_enabled').checked=!!cfg.espnow.enabled;
@@ -603,7 +603,7 @@ async function saveWyoming(){
     name:$('wy_name').value.trim()||'RIG Hover',
     area:$('wy_area').value.trim(),
     port:parseInt($('wy_port').value)||10700,
-    wake_mode:parseInt($('wy_wake').value)||0
+    wake_mode:Number.isNaN(parseInt($('wy_wake').value))?1:parseInt($('wy_wake').value)
   });
   toast('Wyoming settings saved');
 }

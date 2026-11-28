@@ -16,8 +16,8 @@
 class WyomingProtocol : public Protocol {
 public:
     enum class WakeMode : int {
-        kLocalWakeWord = 0,  // On-device ESP-SR wake word + button/web trigger (starts pipeline at ASR)
-        kHaWakeWord = 1,     // Continuous mic streaming to HA openWakeWord/microWakeWord (starts pipeline at WAKE)
+        kManualTrigger = 0,  // Button/web trigger only (starts pipeline at ASR)
+        kHaWakeWord = 1,     // Continuous mic streaming to HA microWakeWord/openWakeWord (starts pipeline at WAKE)
     };
 
     struct StatusSnapshot {
@@ -27,7 +27,7 @@ public:
         bool streaming_mic = false;
         bool receiving_tts = false;
         int port = 10700;
-        WakeMode wake_mode = WakeMode::kLocalWakeWord;
+        WakeMode wake_mode = WakeMode::kHaWakeWord;
         std::string name;
         std::string area;
         std::string hostname;
@@ -53,7 +53,6 @@ public:
     bool IsAudioChannelOpened() const override;
     bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) override;
     bool UsesRawPcm() const override { return true; }
-    void SendWakeWordDetected(const std::string& wake_word) override;
     void SendStartListening(ListeningMode mode) override;
     void SendStopListening() override;
     void SendAbortSpeaking(AbortReason reason) override;
@@ -96,7 +95,7 @@ private:
     void SendInfo(int fd);
     void SendPong(int fd, const char* text);
     void SendPlayed(int fd);
-    void StartPipelineLocked(bool from_wake_word, const std::string& wake_word, bool ha_wake_mode);
+    void StartPipelineLocked(bool ha_wake_mode);
     void CheckTtsPlaybackComplete();
 
     // Helpers
@@ -110,7 +109,7 @@ private:
     std::string area_;
     std::string hostname_;
     int port_ = 10700;
-    std::atomic<WakeMode> wake_mode_{WakeMode::kLocalWakeWord};
+    std::atomic<WakeMode> wake_mode_{WakeMode::kHaWakeWord};
 
     // Runtime status (protected by status_mutex_)
     mutable std::mutex status_mutex_;
@@ -138,8 +137,6 @@ private:
     int tts_sample_width_ = 2;
     int tts_channels_ = 1;
     uint32_t mic_timestamp_ms_ = 0;
-    std::string pending_wake_word_;
-    bool pending_wake_word_valid_ = false;
 
     // Telemetry counters
     std::atomic<uint32_t> pings_replied_{0};

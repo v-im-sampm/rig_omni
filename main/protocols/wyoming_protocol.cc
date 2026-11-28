@@ -144,10 +144,10 @@ void WyomingProtocol::LoadConfigFromNvs() {
     if (port_ < 1024 || port_ > 65535) {
         port_ = default_port;
     }
-    int mode = settings.GetInt("wake_mode", static_cast<int>(WakeMode::kLocalWakeWord));
-    wake_mode_.store(mode == static_cast<int>(WakeMode::kHaWakeWord)
-                         ? WakeMode::kHaWakeWord
-                         : WakeMode::kLocalWakeWord);
+    int mode = settings.GetInt("wake_mode", static_cast<int>(WakeMode::kHaWakeWord));
+    wake_mode_.store(mode == static_cast<int>(WakeMode::kManualTrigger)
+                         ? WakeMode::kManualTrigger
+                         : WakeMode::kHaWakeWord);
     hostname_ = MakeSafeHostname(name_);
 }
 
@@ -294,11 +294,6 @@ bool WyomingProtocol::IsAudioChannelOpened() const {
     return active_fd_.load() >= 0 && satellite_running_.load() && streaming_mic_.load();
 }
 
-void WyomingProtocol::SendWakeWordDetected(const std::string& wake_word) {
-    pending_wake_word_ = wake_word;
-    pending_wake_word_valid_ = true;
-}
-
 void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
     int fd = active_fd_.load();
     if (fd < 0 || !satellite_running_.load()) {
@@ -307,12 +302,7 @@ void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
     }
 
     const bool ha_wake = (wake_mode_.load() == WakeMode::kHaWakeWord);
-    bool from_wake = pending_wake_word_valid_;
-    std::string ww = pending_wake_word_;
-    pending_wake_word_valid_ = false;
-    pending_wake_word_.clear();
-
-    StartPipelineLocked(from_wake, ww, ha_wake);
+    StartPipelineLocked(ha_wake);
 }
 
 void WyomingProtocol::SendStopListening() {
@@ -370,7 +360,7 @@ bool WyomingProtocol::SendText(const std::string& /*text*/) {
     return true;
 }
 
-void WyomingProtocol::StartPipelineLocked(bool from_wake_word, const std::string& wake_word, bool ha_wake_mode) {
+void WyomingProtocol::StartPipelineLocked(bool ha_wake_mode) {
     int fd = active_fd_.load();
     if (fd < 0) {
         return;
@@ -378,21 +368,10 @@ void WyomingProtocol::StartPipelineLocked(bool from_wake_word, const std::string
 
     mic_timestamp_ms_ = 0;
 
-    if (!ha_wake_mode && from_wake_word && !wake_word.empty()) {
-        cJSON* det = cJSON_CreateObject();
-        cJSON_AddStringToObject(det, "name", wake_word.c_str());
-        cJSON_AddNumberToObject(det, "timestamp", 0);
-        SendEvent(fd, "detection", det);
-        cJSON_Delete(det);
-    }
-
     cJSON* pipe = cJSON_CreateObject();
     cJSON_AddStringToObject(pipe, "start_stage", ha_wake_mode ? "wake" : "asr");
     cJSON_AddStringToObject(pipe, "end_stage", "tts");
     cJSON_AddBoolToObject(pipe, "restart_on_end", ha_wake_mode);
-    if (!ha_wake_mode && from_wake_word && !wake_word.empty()) {
-        cJSON_AddStringToObject(pipe, "wake_word_name", wake_word.c_str());
-    }
     SendEvent(fd, "run-pipeline", pipe);
     cJSON_Delete(pipe);
 
@@ -981,40 +960,8 @@ void WyomingProtocol::SendInfo(int fd) {
     cJSON_AddItemToObject(data, "handle", cJSON_CreateArray());
     cJSON_AddItemToObject(data, "intent", cJSON_CreateArray());
 
-    // Local ESP-SR wake word service info
-    cJSON* wake_arr = cJSON_CreateArray();
-    if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
-        cJSON* wp = cJSON_CreateObject();
-        cJSON_AddStringToObject(wp, "name", "esp-sr");
-        cJSON* wp_attr = cJSON_CreateObject();
-        cJSON_AddStringToObject(wp_attr, "name", "Espressif ESP-SR");
-        cJSON_AddStringToObject(wp_attr, "url", "https://github.com/espressif/esp-sr");
-        cJSON_AddItemToObject(wp, "attribution", wp_attr);
-        cJSON_AddBoolToObject(wp, "installed", true);
-        cJSON_AddStringToObject(wp, "description", "On-device WakeNet wake word detection");
-        cJSON_AddStringToObject(wp, "version", "2.3.0");
-
-        cJSON* models = cJSON_CreateArray();
-        cJSON* m1 = cJSON_CreateObject();
-        cJSON_AddStringToObject(m1, "name", "hey_kira");
-        cJSON* m1_attr = cJSON_CreateObject();
-        cJSON_AddStringToObject(m1_attr, "name", "RIG-Omni");
-        cJSON_AddStringToObject(m1_attr, "url", "https://github.com/LuwuDynamics/rig_omni");
-        cJSON_AddItemToObject(m1, "attribution", m1_attr);
-        cJSON_AddBoolToObject(m1, "installed", true);
-        cJSON_AddStringToObject(m1, "description", "On-device wake word");
-        cJSON_AddStringToObject(m1, "version", fw_ver);
-        cJSON* langs = cJSON_CreateArray();
-        cJSON_AddItemToArray(langs, cJSON_CreateString("en"));
-        cJSON_AddItemToArray(langs, cJSON_CreateString("zh"));
-        cJSON_AddItemToObject(m1, "languages", langs);
-        cJSON_AddStringToObject(m1, "phrase", "Hey Kira");
-        cJSON_AddItemToArray(models, m1);
-
-        cJSON_AddItemToObject(wp, "models", models);
-        cJSON_AddItemToArray(wake_arr, wp);
-    }
-    cJSON_AddItemToObject(data, "wake", wake_arr);
+    // Wake word detection is handled by Home Assistant (microWakeWord / openWakeWord)
+    cJSON_AddItemToObject(data, "wake", cJSON_CreateArray());
 
     // Microphone info
     cJSON* mic_arr = cJSON_CreateArray();
@@ -1072,12 +1019,8 @@ void WyomingProtocol::SendInfo(int fd) {
         cJSON_AddStringToObject(sat, "area", sat_area.c_str());
     }
     cJSON_AddBoolToObject(sat, "has_vad", false);
-    cJSON* active_ww = cJSON_CreateArray();
-    if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
-        cJSON_AddItemToArray(active_ww, cJSON_CreateString("hey_kira"));
-    }
-    cJSON_AddItemToObject(sat, "active_wake_words", active_ww);
-    cJSON_AddNumberToObject(sat, "max_active_wake_words", 1);
+    cJSON_AddItemToObject(sat, "active_wake_words", cJSON_CreateArray());
+    cJSON_AddNumberToObject(sat, "max_active_wake_words", 0);
     cJSON_AddBoolToObject(sat, "supports_trigger", false);
     cJSON_AddItemToObject(data, "satellite", sat);
 
@@ -1189,7 +1132,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
 
     if (type == "voice-stopped") {
         SetStateString("Thinking");
-        if (wake_mode_.load() == WakeMode::kLocalWakeWord && streaming_mic_.exchange(false)) {
+        if (wake_mode_.load() == WakeMode::kManualTrigger && streaming_mic_.exchange(false)) {
             cJSON* stop_data = cJSON_CreateObject();
             cJSON_AddNumberToObject(stop_data, "timestamp", mic_timestamp_ms_);
             SendEvent(slot.fd, "audio-stop", stop_data);
@@ -1220,7 +1163,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
             last_transcript_ = text;
             state_str_ = "Thinking";
         }
-        if (wake_mode_.load() == WakeMode::kLocalWakeWord) {
+        if (wake_mode_.load() == WakeMode::kManualTrigger) {
             streaming_mic_.store(false);
         }
         cJSON* msg = cJSON_CreateObject();

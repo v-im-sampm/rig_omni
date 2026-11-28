@@ -111,8 +111,6 @@ macro(rig_board dir name bin_name)
     set(BUILTIN_ICON_FONT font_puhui_basic_20_4)
     set(EMOTE_EXTERNAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}")
     set(EMOTE_RESOLUTION "240_240")
-    set(WAKENET_MODEL "wn9_xiaolutongxue")
-    set(WAKENET_SRC "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/wakenet/${WAKENET_MODEL}")
     set(BUILD_CUSTOM_ASSETS TRUE)
     file(GLOB BOARD_OGG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.ogg")
     list(APPEND BOARD_EMBED_FILES ${BOARD_OGG_FILES})
@@ -136,10 +134,6 @@ elseif(CONFIG_BOARD_TYPE_TARS)
     # the round-display boards so changing the TARS interface cannot affect
     # Puppy, Hover, or Arm.
     set(EMOTE_RESOLUTION "320_240")
-    # 唤醒词走 ESP-SR WakeNet（Hey Kira，CONFIG_SR_WN_WN9_HEYKIRA_TTS3），
-    # 与其他板共用 staging 打包机制；基础包仍为小路同学，Kira 由 Kconfig 追加。
-    set(WAKENET_MODEL "wn9_xiaolutongxue")
-    set(WAKENET_SRC "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/wakenet/${WAKENET_MODEL}")
     set(BUILD_CUSTOM_ASSETS TRUE)
     # 自动收集板子专属音效（.ogg 文件放在 board/ 目录即可）
     file(GLOB BOARD_OGG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.ogg")
@@ -172,12 +166,6 @@ if(CONFIG_USE_AUDIO_PROCESSOR)
     list(APPEND SOURCES "audio/processors/afe_audio_processor.cc")
 else()
     list(APPEND SOURCES "audio/processors/no_audio_processor.cc")
-endif()
-if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4)
-    list(APPEND SOURCES "audio/wake_words/afe_wake_word.cc")
-    list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
-else()
-    list(APPEND SOURCES "audio/wake_words/esp_wake_word.cc")
 endif()
 
 # Auto Select Additional Sources
@@ -318,24 +306,17 @@ add_custom_target(lang_header ALL
     DEPENDS ${LANG_HEADER}
 )
 
-# Find ESP-SR component dynamically
-find_component_by_pattern("espressif__esp-sr" ESP_SR_COMPONENT ESP_SR_COMPONENT_PATH)
-if(ESP_SR_COMPONENT_PATH)
-    set(ESP_SR_MODEL_PATH "${ESP_SR_COMPONENT_PATH}/model")
-endif()
-
 # Find esp_emote_assets component dynamically (provides CBin font files)
 find_component_by_pattern("esp_emote_assets" EMOTE_ASSETS_COMPONENT EMOTE_ASSETS_COMPONENT_PATH)
 if(EMOTE_ASSETS_COMPONENT_PATH)
     set(EMOTE_FONTS_PATH "${EMOTE_ASSETS_COMPONENT_PATH}/font")
 endif()
 
-# Function to build board custom assets (wakenet + EAF emotes)
+# Function to build board custom assets (EAF emotes)
 function(build_board_custom_assets assets_partition_size)
     set(ASSETS_BIN "${CMAKE_BINARY_DIR}/board_assets.bin")
     set(BUILD_SCRIPT "${PROJECT_DIR}/tools/spiffs_assets/build.py")
     set(EMOTE_FONTS_CBIN "${EMOTE_FONTS_PATH}")
-    set(ESP_SR_WAKENET_PATH "${PROJECT_DIR}/managed_components/espressif__esp-sr/model/wakenet_model")
     set(EMOTE_RES_STAGING "${CMAKE_BINARY_DIR}/emote_res_staging")
     
     # Build arguments for board assets
@@ -361,40 +342,10 @@ function(build_board_custom_assets assets_partition_size)
         message(STATUS "Using domestic wificonfig.eaf")
     endif()
     
-    # Boards using the ESP-SR wake-word path pack those model files into the
-    # assets image. TARS instead reads its TFLite model from the models
-    # partition, so it intentionally skips this staging step.
-    if(NOT DEFINED BUILD_WAKENET_ASSETS OR BUILD_WAKENET_ASSETS)
-        # Copy wakenet model from board directory to ESP-SR model directory if not exists.
-        set(WAKENET_DST "${ESP_SR_WAKENET_PATH}/${WAKENET_MODEL}")
-        if(EXISTS "${WAKENET_SRC}" AND NOT EXISTS "${WAKENET_DST}")
-            message(STATUS "Copying wakenet model: ${WAKENET_SRC} -> ${WAKENET_DST}")
-            file(COPY "${WAKENET_SRC}" DESTINATION "${ESP_SR_WAKENET_PATH}")
-        endif()
-
-        set(WAKENET_STAGING "${CMAKE_BINARY_DIR}/wakenet_staging")
-        set(WAKENET_STAGING_CMDS
-            COMMAND ${CMAKE_COMMAND} -E remove_directory "${WAKENET_STAGING}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${WAKENET_STAGING}"
-            # Always include custom wake word model
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${WAKENET_SRC}" "${WAKENET_STAGING}/${WAKENET_MODEL}"
-        )
-        # Include Kconfig-selected models (e.g. Hey Kira for overseas)
-        if(CONFIG_SR_WN_WN9_HEYKIRA_TTS3)
-            set(HEYKIRA_MODEL_DIR "${ESP_SR_WAKENET_PATH}/wn9_heykira_tts3")
-            list(APPEND WAKENET_STAGING_CMDS
-                COMMAND ${CMAKE_COMMAND} -E copy_directory "${HEYKIRA_MODEL_DIR}" "${WAKENET_STAGING}/wn9_heykira_tts3"
-            )
-            message(STATUS "Including Hey Kira wake word model in staging")
-        endif()
-        list(APPEND BUILD_ARGS "--wakenet_model" "${WAKENET_STAGING}")
-    endif()
-    
     # Create custom command to build board assets
     add_custom_command(
         OUTPUT ${ASSETS_BIN}
         COMMAND ${CMAKE_COMMAND} -E echo "Building board custom assets..."
-        ${WAKENET_STAGING_CMDS}
         # Stage emote resources per build so domestic/international packaging
         # never rewrites generated files in the board source directory.
         COMMAND ${CMAKE_COMMAND} -E remove_directory "${EMOTE_RES_STAGING}"
@@ -409,7 +360,7 @@ function(build_board_custom_assets assets_partition_size)
             ${EMOTE_EXTERNAL_PATH}/${EMOTE_RESOLUTION}/layout.json
             ${EAF_FILES}
         WORKING_DIRECTORY ${PROJECT_DIR}/tools/spiffs_assets
-        COMMENT "Building board custom assets (wakenet + EAF emotes)"
+        COMMENT "Building board custom assets (EAF emotes)"
         VERBATIM
     )
     
@@ -451,7 +402,6 @@ function(build_default_assets_bin)
         list(APPEND BUILD_ARGS "--extra_files" "${DEFAULT_ASSETS_EXTRA_FILES}")
     endif()
     
-    list(APPEND BUILD_ARGS "--esp_sr_model_path" "${ESP_SR_MODEL_PATH}")
     list(APPEND BUILD_ARGS "--xiaozhi_fonts_path" "${EMOTE_ASSETS_COMPONENT_PATH}")
     
     # Create custom command to build assets
@@ -536,7 +486,7 @@ endfunction()
 partition_table_get_partition_info(size "--partition-name assets" "size")
 partition_table_get_partition_info(offset "--partition-name assets" "offset")
 if ("${size}" AND "${offset}")
-    # Auto build custom assets with wakenet + EAF emotes
+    # Auto build custom assets with EAF emotes
     if(BUILD_CUSTOM_ASSETS)
         build_board_custom_assets("${size}")
         # Use the generated assets.bin from build directory

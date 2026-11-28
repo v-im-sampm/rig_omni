@@ -183,9 +183,6 @@ def write_sdkconfig_seed(path: Path, board: str, region: str) -> None:
             "CONFIG_FIRMWARE_REGION_OVERSEAS=y"
             if region == "gb"
             else "# CONFIG_FIRMWARE_REGION_OVERSEAS is not set",
-            "CONFIG_SR_WN_WN9_HEYKIRA_TTS3=y"
-            if region == "gb"
-            else "# CONFIG_SR_WN_WN9_HEYKIRA_TTS3 is not set",
             "CONFIG_FLASH_EXPRESSION_ASSETS=y",
             "CONFIG_USE_EMOTE_MESSAGE_STYLE=y",
             "",

@@ -3,13 +3,11 @@
 Build the spiffs assets partition
 
 Usage:
-    ./build.py --wakenet_model <wakenet_model_dir> \
-        --text_font <text_font_file> \
+    ./build.py --text_font <text_font_file> \
         --emoji_collection <emoji_collection_dir>
 
 Example:
-    ./build.py --wakenet_model ../../managed_components/espressif__esp-sr/model/wakenet_model/wn9_nihaoxiaozhi_tts \
-        --text_font ../../components/xiaozhi-fonts/build/font_puhui_common_20_4.bin \
+    ./build.py --text_font ../../components/xiaozhi-fonts/build/font_puhui_common_20_4.bin \
         --emoji_collection ../../components/xiaozhi-fonts/build/emojis_64/
 """
 
@@ -43,58 +41,6 @@ def copy_directory(src, dst):
         print(f"Copied directory: {src} -> {dst}")
     else:
         print(f"Warning: Source directory does not exist: {src}")
-
-
-def process_wakenet_model(wakenet_model_dir, build_dir, assets_dir):
-    """Process wakenet_model parameter
-    
-    Supports two input formats:
-    - Single model directory (e.g. .../wn9_xiaolutongxue) — copied as one model
-    - Staging directory with multiple model subdirectories — all models copied
-    """
-    if not wakenet_model_dir:
-        return None
-    
-    # Copy input directory to build directory
-    wakenet_build_dir = os.path.join(build_dir, "wakenet_model")
-    if os.path.exists(wakenet_build_dir):
-        shutil.rmtree(wakenet_build_dir)
-    
-    # Detect if input is a directory of models (contains subdirs) or a single model
-    has_subdirs = any(
-        os.path.isdir(os.path.join(wakenet_model_dir, d))
-        for d in os.listdir(wakenet_model_dir)
-    )
-    
-    if has_subdirs:
-        # Staging directory with multiple model subdirectories — copy contents directly
-        copy_directory(wakenet_model_dir, wakenet_build_dir)
-        print(f"Staging directory detected, copied all models from: {wakenet_model_dir}")
-    else:
-        # Single model directory — copy as subdirectory (backward compatible)
-        copy_directory(wakenet_model_dir, os.path.join(wakenet_build_dir, os.path.basename(wakenet_model_dir)))
-    
-    # List models being packed
-    for item in os.listdir(wakenet_build_dir):
-        item_path = os.path.join(wakenet_build_dir, item)
-        if os.path.isdir(item_path):
-            print(f"  Model: {item}")
-    
-    # Use pack_model.py to generate srmodels.bin
-    srmodels_output = os.path.join(wakenet_build_dir, "srmodels.bin")
-    try:
-        subprocess.run([
-            sys.executable, "pack_model.py", 
-            "-m", wakenet_build_dir, 
-            "-o", "srmodels.bin"
-        ], check=True, cwd=os.path.dirname(__file__))
-        print(f"Generated: {srmodels_output}")
-        # Copy srmodels.bin to assets directory
-        copy_file(srmodels_output, os.path.join(assets_dir, "srmodels.bin"))
-        return "srmodels.bin"
-    except subprocess.CalledProcessError as e:
-        print(f"Error: Failed to generate srmodels.bin: {e}")
-        return None
 
 
 def process_text_font(text_font_file, assets_dir):
@@ -285,14 +231,11 @@ def process_board_collection(target_board_dir, res_path, assets_dir):
     
     return emoji_collection, icon_collection, layout_json
 
-def generate_index_json(assets_dir, srmodels, text_font, emoji_collection, icon_collection, layout_json):
+def generate_index_json(assets_dir, text_font, emoji_collection, icon_collection, layout_json):
     """Generate index.json file"""
     index_data = {
         "version": 1
     }
-    
-    if srmodels:
-        index_data["srmodels"] = srmodels
     
     if text_font:
         index_data["text_font"] = text_font
@@ -348,7 +291,6 @@ def generate_config_json(build_dir, assets_dir, assets_size):
 
 def main():
     parser = argparse.ArgumentParser(description='Build the spiffs assets partition')
-    parser.add_argument('--wakenet_model', help='Path to wakenet model directory')
     parser.add_argument('--text_font', help='Path to text font file')
     parser.add_argument('--emoji_collection', help='Path to emoji collection directory')
 
@@ -379,7 +321,6 @@ def main():
     print("Starting to build SPIFFS assets partition...")
     
     # Process each parameter
-    srmodels = process_wakenet_model(args.wakenet_model, build_dir, assets_dir)
     text_font = process_text_font(args.text_font, assets_dir)
 
     if(args.target_board):
@@ -390,7 +331,7 @@ def main():
         layout_json = []
     
     # Generate index.json
-    generate_index_json(assets_dir, srmodels, text_font, emoji_collection, icon_collection, layout_json)
+    generate_index_json(assets_dir, text_font, emoji_collection, icon_collection, layout_json)
     
     # Generate config.json
     config_path = generate_config_json(build_dir, assets_dir, args.assets_size)

@@ -120,7 +120,6 @@ list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR})
 | 修改 IMU/按键/电池/摄像头驱动 | `boards/common/` |
 | 修改音频/显示/LED/协议 | 对应的共享子系统目录 |
 | 新增 EAF 表情动画 | `boards/<板子>/emoji/` |
-| 修改唤醒词模型 | `boards/<板子>/wakenet/` |
 
 ### 规则 5：Kconfig 修改需同步各板型
 

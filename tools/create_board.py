@@ -189,12 +189,6 @@ def collect_board_info():
         rotation = ask_choice("摄像头旋转角度", ["0", "90", "180", "270"])
         info["camera_rotation"] = rotation if isinstance(rotation, str) else rotation[0]
 
-    if confirm("\n🗣️  是否需要唤醒词?"):
-        info["has_wakenet"] = True
-        info["wakenet_model"] = ask("  唤醒词模型", default="wn9_xiaolutongxue")
-    else:
-        info["has_wakenet"] = False
-
     print("\n" + "=" * 60)
     print("  📋 配置汇总")
     print("=" * 60)
@@ -351,8 +345,6 @@ def create_board_files(info):
         print("  ✓ 创建 version.txt")
 
     link_dir(base_path / "emoji", board_path / "emoji", "emoji")
-    if info.get("has_wakenet"):
-        link_dir(base_path / "wakenet", board_path / "wakenet", "wakenet")
     if info.get("has_display"):
         res_dir = info["display_resolution"]
         link_dir(base_path / res_dir, board_path / res_dir, res_dir)
@@ -449,11 +441,6 @@ def register_in_build_system(info):
         f'elseif(CONFIG_{kid})\n'
         f'    rig_board("{info["board_dir"]}" "{info["board_display"]}" "{info["project_bin"]}")\n'
     )
-    if info.get("has_wakenet") and info.get("wakenet_model") not in (None, "wn9_xiaolutongxue"):
-        new_block += (
-            f'    set(WAKENET_MODEL "{info["wakenet_model"]}")\n'
-            '    set(WAKENET_SRC "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/wakenet/${WAKENET_MODEL}")\n'
-        )
     if tars_marker in main_text:
         main_cmake.write_text(
             main_text.replace(tars_marker, new_block + tars_marker, 1),

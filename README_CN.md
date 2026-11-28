@@ -28,7 +28,7 @@ ESP32-S3 · 语音 AI · 机器人运动 · EAF 动画 · TARS 终端 · MCP 工
 
 RIG-Omni 是基于 ESP32-S3 的开源机器人固件，同一代码库支持四种形态：五舵机机器狗 **Puppy**、双轮平衡机器人 **Hover**、机械臂 **ARM**，以及致敬《星际穿越》、配备横屏终端的行走机器人 **TARS**。
 
-各板型共享语音交互、网络连接、传感器驱动和 MCP 工具，并独立实现运动控制与显示界面。Puppy、Hover、ARM 使用 240×240 圆屏，TARS 使用 320×240 横屏显示日志和实时状态。唤醒词在本地检测，对话识别和语音合成依赖网络服务。
+各板型共享语音交互、网络连接、传感器驱动和 MCP 工具，并独立实现运动控制与显示界面。Puppy、Hover、ARM 使用 240×240 圆屏，TARS 使用 320×240 横屏显示日志和实时状态。唤醒词通过 Home Assistant（microWakeWord / openWakeWord）与 Wyoming 协议处理，对话识别和语音合成依赖网络服务。
 
 > 愿景：为每一位机器人爱好者提供直觉、模块化且愉悦的固件体验。
 
@@ -38,7 +38,7 @@ RIG-Omni 是基于 ESP32-S3 的开源机器人固件，同一代码库支持四�
 
 | 类别 | 能力 |
 | --- | --- |
-| 🧠 语音 AI | 离线唤醒词、云端 ASR/TTS、VAD 检测、AGC 增益 |
+| 🧠 语音 AI | Home Assistant Wyoming（microWakeWord）、ASR/TTS、VAD 检测、AGC 增益 |
 | 🎭 显示界面 | 圆屏 EAF 表情动画、TARS 专属双栏终端 |
 | 🤖 运动控制 | 舵机步态、轮式平衡、Hover 云台模式、ARM 标定与示教 |
 | 📡 网络连接 | BluFi 蓝牙配网、OTA 固件升级、HMAC 设备激活 |
@@ -111,7 +111,7 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 将 `/dev/ttyUSB0` 替换为实际串口，macOS 下通常为 `/dev/cu.usbmodem…`。编译前选择固件区域，让配网二维码与要使用的网络服务匹配。
 
-`idf.py build` 构建应用和所选板型的资源，`idf.py flash` 烧录配置中的镜像。首次烧录或切换板型、区域时，应一起更新匹配的应用和资源。修改板级 `.ogg` 会更新应用固件；修改 EAF 动画或打包的唤醒模型会更新资源镜像。
+`idf.py build` 构建应用和所选板型的资源，`idf.py flash` 烧录配置中的镜像。首次烧录或切换板型、区域时，应一起更新匹配的应用和资源。修改板级 `.ogg` 会更新应用固件；修改 EAF 动画会更新资源镜像。
 
 板型版本保存在 `main/boards/<board>/version.txt`，可在 `build/project_description.json` 中核对一次构建实际使用的版本。
 
@@ -140,7 +140,7 @@ TARS 的不同区域构建共用同一套专属英文提示音；区域选择决
 ```
 RIG-Omni/
 ├── main/                    # 固件源码
-│   ├── audio/               # 音频编解码、唤醒词、处理器
+│   ├── audio/               # 音频编解码、音频服务、处理器
 │   ├── display/             # LCD 驱动、EAF 表情引擎、LVGL
 │   ├── led/                 # LED 灯带 & GPIO 灯控制
 │   ├── protocols/           # MQTT & WebSocket 通信
@@ -192,7 +192,6 @@ idf.py menuconfig
 - 板级初始化（`<board>_board.cc`）和引脚配置（`board_config.h`）
 - 运动逻辑（`robot.cc/h`、`robot_action.cc/h`）与电机适配（`motor.cc/h`）
 - 显示资源（`emoji/`、`240_240/`；TARS 使用 `320_240/`）
-- 唤醒词模型（`wakenet/`）
 - 调试工具（Hover 的 `hover_debug_server.cc/h`）
 
 共享驱动位于 `main/boards/common/`，其中 `motors/` 提供 EM3、SCS009、KP4012 协议及 SCS 总线实现，各板型的电机适配层负责具体电机 ID 和配置。
@@ -232,14 +231,12 @@ idf.py menuconfig
 | --- | --- | --- |
 | OTA 地址 | `xl-api.xgorobot.com` | `xl-api.luwudynamics.ai` |
 | 默认语言 | zh_CN | en_US |
-| 唤醒词 | 板型模型及当前 ESP-SR 配置 | 板型模型 + Hey Kira |
 | 配网表情 | 国内版二维码 | 海外版二维码 |
 
 区域选择自动联动以下配置：
 
 - **OTA 地址** — 不同的固件升级和服务器地址发现端点
 - **默认语言** — 国内默认 zh_CN，海外默认 en_US（用户仍可通过 MCP 切换）
-- **唤醒词** — 海外版启用 ESP-SR 内置的 "Hey Kira"；实际打包模型同时取决于板型及当前 ESP-SR 配置
 - **配网 EAF 动画** — 构建时自动选择对应区域的 `wificonfig.eaf`（含区域专属二维码）
 
 `wificonfig.eaf` 在构建时自动生成。每个板型保留两个源文件：

@@ -426,8 +426,8 @@ static esp_err_t config_post_handler(httpd_req_t* req) {
             if (cJSON* it = cJSON_GetObjectItem(wj, "area"); cJSON_IsString(it)) area = it->valuestring;
             if (cJSON* it = cJSON_GetObjectItem(wj, "port"); cJSON_IsNumber(it)) port = it->valueint;
             if (cJSON* it = cJSON_GetObjectItem(wj, "wake_mode"); cJSON_IsNumber(it)) {
-                mode = (it->valueint == 1) ? WyomingProtocol::WakeMode::kHaWakeWord
-                                           : WyomingProtocol::WakeMode::kLocalWakeWord;
+                mode = (it->valueint == 0) ? WyomingProtocol::WakeMode::kManualTrigger
+                                           : WyomingProtocol::WakeMode::kHaWakeWord;
             }
             wy->UpdateConfig(name, area, port, mode);
         }

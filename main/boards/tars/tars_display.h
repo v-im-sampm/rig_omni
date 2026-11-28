@@ -8,8 +8,8 @@
 #include <string>
 
 // TARS does not use a character face.  It keeps the emote asset runtime for
-// wake-word assets, but renders its interaction state as two independent
-// mission consoles on the landscape panel.
+// display assets (such as layout and provisioning QR animations), and renders
+// its interaction state as two independent mission consoles on the landscape panel.
 class TarsDisplay final : public emote::EmoteDisplay {
 public:
     TarsDisplay(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t panel_io, int width, int height);
