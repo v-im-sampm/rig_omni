@@ -11,6 +11,7 @@
 #include "wyoming_protocol.h"
 #endif
 
+#include <esp_heap_caps.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
 #include <esp_now.h>
@@ -136,12 +137,32 @@ public:
         initialized_ = true;
         running_ = true;
 
-        BaseType_t ok = xTaskCreatePinnedToCore(
-            LinkTaskStatic, "espnow_link", 4096, this, 4, &link_task_, 0);
-        if (ok != pdPASS) {
-            ESP_LOGE(TAG, "Failed to create espnow_link task");
-            running_ = false;
-            return false;
+        constexpr size_t kLinkStackSize = 4096;
+        if (!link_task_stack_) {
+            link_task_stack_ = static_cast<StackType_t*>(
+                heap_caps_malloc(kLinkStackSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (!link_task_tcb_) {
+            link_task_tcb_ = static_cast<StaticTask_t*>(
+                heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (link_task_stack_ && link_task_tcb_) {
+            link_task_ = xTaskCreateStaticPinnedToCore(
+                LinkTaskStatic, "espnow_link", kLinkStackSize, this, 4,
+                link_task_stack_, link_task_tcb_, 0);
+            if (link_task_ == nullptr) {
+                ESP_LOGE(TAG, "Failed to create static espnow_link task");
+                running_ = false;
+                return false;
+            }
+        } else {
+            BaseType_t ok = xTaskCreatePinnedToCore(
+                LinkTaskStatic, "espnow_link", kLinkStackSize, this, 4, &link_task_, 0);
+            if (ok != pdPASS) {
+                ESP_LOGE(TAG, "Failed to create espnow_link task");
+                running_ = false;
+                return false;
+            }
         }
 
         uint8_t ch = 0;
@@ -168,6 +189,14 @@ public:
         }
         if (instance_ == this) {
             instance_ = nullptr;
+        }
+        if (link_task_stack_) {
+            heap_caps_free(link_task_stack_);
+            link_task_stack_ = nullptr;
+        }
+        if (link_task_tcb_) {
+            heap_caps_free(link_task_tcb_);
+            link_task_tcb_ = nullptr;
         }
     }
 
@@ -672,6 +701,8 @@ private:
     SemaphoreHandle_t peer_mutex_ = nullptr;
     SemaphoreHandle_t data_mutex_ = nullptr;
     TaskHandle_t link_task_ = nullptr;
+    StackType_t* link_task_stack_ = nullptr;
+    StaticTask_t* link_task_tcb_ = nullptr;
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> running_{false};

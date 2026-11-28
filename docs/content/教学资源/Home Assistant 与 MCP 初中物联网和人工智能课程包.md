@@ -317,4 +317,5 @@ Label each task “May run automatically / Requires human confirmation / Not all
 1. **“Does having MQTT mean it can connect to Home Assistant?”** No. MQTT is a transport protocol; an HA-usable device must also follow HA integration, entity, or MQTT Discovery conventions. The current RIG code does not implement this integration layer, but the proprietary platform can independently control devices already integrated with HA through the HA REST API.
 2. **“Is MCP the AI model itself?”** No. MCP is a protocol through which AI exchanges information with external tools: what they can do, how to call them, and what results they return. The model, client, server, and physical device are separate roles.
 3. **“Does a successful AI tool call mean the system is safe?”** No. Correctness also depends on permissions, parameter limits, environmental checks, timeouts, logs, privacy, and human confirmation.
+
 ```

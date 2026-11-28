@@ -10,6 +10,7 @@
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <lwip/inet.h>
@@ -99,6 +100,14 @@ WyomingProtocol::~WyomingProtocol() {
     }
     for (int i = 0; i < 40 && running_.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    if (server_task_stack_) {
+        heap_caps_free(server_task_stack_);
+        server_task_stack_ = nullptr;
+    }
+    if (server_task_tcb_) {
+        heap_caps_free(server_task_tcb_);
+        server_task_tcb_ = nullptr;
     }
     StopMdns();
     if (g_active_wyoming == this) {
@@ -218,18 +227,37 @@ bool WyomingProtocol::Start() {
     restart_requested_ = false;
     StartMdns();
 
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        [](void* arg) {
-            auto* self = static_cast<WyomingProtocol*>(arg);
-            self->ServerTask();
-            self->server_task_handle_ = nullptr;
-            vTaskDelete(nullptr);
-        },
-        "wyoming_srv", 8192, this, 5, &server_task_handle_, 0);
+    auto task_entry = [](void* arg) {
+        auto* self = static_cast<WyomingProtocol*>(arg);
+        self->ServerTask();
+        self->server_task_handle_ = nullptr;
+        vTaskDelete(nullptr);
+    };
 
-    if (ok != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create wyoming_srv task");
-        return false;
+    constexpr size_t kStackSize = 8192;
+    if (!server_task_stack_) {
+        server_task_stack_ = static_cast<StackType_t*>(
+            heap_caps_malloc(kStackSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (!server_task_tcb_) {
+        server_task_tcb_ = static_cast<StaticTask_t*>(
+            heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+    if (server_task_stack_ && server_task_tcb_) {
+        server_task_handle_ = xTaskCreateStaticPinnedToCore(
+            task_entry, "wyoming_srv", kStackSize, this, 5,
+            server_task_stack_, server_task_tcb_, 0);
+        if (server_task_handle_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create static wyoming_srv task");
+            return false;
+        }
+    } else {
+        BaseType_t ok = xTaskCreatePinnedToCore(
+            task_entry, "wyoming_srv", kStackSize, this, 5, &server_task_handle_, 0);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create wyoming_srv task");
+            return false;
+        }
     }
     return true;
 }

@@ -85,6 +85,9 @@ static void OnFlushCallback(int x_start, int y_start, int x_end, int y_end, cons
         esp_err_t err = esp_lcd_panel_draw_bitmap(panel, x_start, y_start, x_end, y_end, src);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "draw_bitmap failed: %s, frame skipped (will redraw next flush)", esp_err_to_name(err));
+            // Notify GFX that flush ended; SPI DMA callback will not fire on a failed submit,
+            // and leaving flush pending deadlocks emote_task and any caller taking the emote lock.
+            emote_notify_flush_finished(handle);
         }
     }
 }

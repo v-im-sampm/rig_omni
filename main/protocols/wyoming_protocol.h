@@ -148,6 +148,8 @@ private:
 
     bool mdns_started_ = false;
     TaskHandle_t server_task_handle_ = nullptr;
+    StackType_t* server_task_stack_ = nullptr;
+    StaticTask_t* server_task_tcb_ = nullptr;
 };
 
 #endif // _WYOMING_PROTOCOL_H_
