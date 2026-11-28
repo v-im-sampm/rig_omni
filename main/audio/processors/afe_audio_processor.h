@@ -45,7 +45,7 @@ private:
 
     // Static task resources for PSRAM stack allocation
     StackType_t* task_stack_ = nullptr;
-    StaticTask_t task_tcb_;
+    StaticTask_t* task_tcb_ = nullptr;
 
     void AudioProcessorTask();
 };

@@ -186,12 +186,12 @@ void AudioService::Start() {
         opus_codec_stack_ = (StackType_t*)heap_caps_malloc(opus_codec_stack_size, MALLOC_CAP_SPIRAM);
     }
 
-    /* Start the opus codec task with PSRAM stack */
+    /* Start the opus codec task with PSRAM stack (priority 6 so TTS resampling isn't starved by TCP/UI tasks) */
     opus_codec_task_handle_ = xTaskCreateStatic([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->OpusCodecTask();
         vTaskDelete(NULL);
-    }, "opus_codec", opus_codec_stack_size / sizeof(StackType_t), this, 2,
+    }, "opus_codec", opus_codec_stack_size / sizeof(StackType_t), this, 6,
        opus_codec_stack_, &opus_codec_tcb_);
 }
 
@@ -390,6 +390,7 @@ void AudioService::OpusCodecTask() {
                     }
 
                     if (src_rate != codec_->output_sample_rate()) {
+                        std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
                         if (pcm_output_resampler_ == nullptr || pcm_output_resampler_rate_ != src_rate) {
                             if (pcm_output_resampler_ != nullptr) {
                                 esp_ae_rate_cvt_close(pcm_output_resampler_);
@@ -598,11 +599,16 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 }
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+    const size_t max_packets = (packet && packet->is_pcm)
+        ? MAX_PCM_DECODE_PACKETS_IN_QUEUE
+        : MAX_DECODE_PACKETS_IN_QUEUE;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-    if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
+    if (audio_decode_queue_.size() >= max_packets) {
         if (wait) {
-            audio_queue_cv_.wait(lock, [this]() { return audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE; });
+            audio_queue_cv_.wait(lock, [this, max_packets]() { return audio_decode_queue_.size() < max_packets; });
         } else {
+            ESP_LOGW(TAG, "Decode queue full (%u/%u), dropping audio packet",
+                     (unsigned)audio_decode_queue_.size(), (unsigned)max_packets);
             return false;
         }
     }

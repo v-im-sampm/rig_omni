@@ -47,10 +47,13 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms) {
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     afe_data_ = afe_iface_->create_from_config(afe_config);
     
-    /* Allocate task stack in PSRAM */
+    /* Allocate task stack in PSRAM and TCB in internal RAM */
     const size_t stack_size = 4096;
     if (task_stack_ == nullptr) {
         task_stack_ = (StackType_t*)heap_caps_malloc(stack_size, MALLOC_CAP_SPIRAM);
+    }
+    if (task_tcb_ == nullptr) {
+        task_tcb_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
 
     xTaskCreateStatic([](void* arg) {
@@ -58,7 +61,7 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms) {
         this_->AudioProcessorTask();
         vTaskDelete(NULL);
     }, "audio_communication", stack_size / sizeof(StackType_t), this, 6, 
-       task_stack_, &task_tcb_);
+       task_stack_, task_tcb_);
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {
@@ -67,6 +70,9 @@ AfeAudioProcessor::~AfeAudioProcessor() {
     }
     if (task_stack_ != nullptr) {
         heap_caps_free(task_stack_);
+    }
+    if (task_tcb_ != nullptr) {
+        heap_caps_free(task_tcb_);
     }
     vEventGroupDelete(event_group_);
 }

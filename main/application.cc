@@ -635,8 +635,8 @@ void Application::InitializeProtocol() {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([this, display, message = std::string(text->valuestring)]() {
                     display->SetChatMessage("user", message.c_str());
-                    // 人说完话，播放发送音效（打断模式下不播放，避免干扰）
-                    if (GetAecMode() == kAecOff) {
+                    // 人说完话，播放发送音效（打断模式下不播放，且已开始 TTS 播报时不再插入避免串音）
+                    if (GetAecMode() == kAecOff && GetDeviceState() == kDeviceStateListening) {
                         audio_service_.PlaySound(BOARD_SOUND(MESSAGE_SEND, MESSAGE_SEND));
                     }
                     // 收到 STT 识别结果，切换到思考状态
