@@ -1,6 +1,7 @@
 #include "hover_debug_server.h"
 #include "hover_web_ui.h"
 #include "hover_espnow.h"
+#include "hover_face_track.h"
 #include "robot.h"
 #include "motor.h"
 #include "imu.h"
@@ -175,6 +176,10 @@ static cJSON* build_config_json() {
     cJSON_AddNumberToObject(hd, "torque_enable", t.head_torque_enable);
     cJSON_AddItemToObject(root, "head", hd);
 
+    cJSON* aud = cJSON_CreateObject();
+    cJSON_AddBoolToObject(aud, "startup_sound", t.startup_sound_enable != 0);
+    cJSON_AddItemToObject(root, "audio", aud);
+
 #if CONFIG_USE_WYOMING_PROTOCOL
     if (auto* wy = WyomingProtocol::GetActiveInstance()) {
         auto snap = wy->GetStatusSnapshot();
@@ -212,6 +217,39 @@ static cJSON* build_config_json() {
     cJSON_AddNumberToObject(rcj, "offline_channel", rc.offline_channel);
     cJSON_AddItemToObject(root, "espnow", rcj);
 
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+    auto ft = hover_face_track_get_config();
+    cJSON* ftj = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ftj, "enabled", ft.enabled);
+    cJSON_AddBoolToObject(ftj, "wake_to_look", ft.wake_to_look);
+    cJSON_AddBoolToObject(ftj, "wake_search_scan", ft.wake_search_scan);
+    cJSON_AddBoolToObject(ftj, "pan_enabled", ft.pan_enabled);
+    cJSON_AddBoolToObject(ftj, "tilt_enabled", ft.tilt_enabled);
+    cJSON_AddBoolToObject(ftj, "body_yaw_follow", ft.body_yaw_follow);
+    cJSON_AddBoolToObject(ftj, "invert_pan", ft.invert_pan);
+    cJSON_AddBoolToObject(ftj, "invert_tilt", ft.invert_tilt);
+    cJSON_AddBoolToObject(ftj, "cam_hmirror", ft.cam_hmirror);
+    cJSON_AddBoolToObject(ftj, "cam_vflip", ft.cam_vflip);
+    cJSON_AddBoolToObject(ftj, "cam_swap_bytes", ft.cam_swap_bytes);
+    cJSON_AddBoolToObject(ftj, "return_center", ft.return_center);
+    cJSON_AddNumberToObject(ftj, "score_thresh", ft.score_thresh);
+    cJSON_AddNumberToObject(ftj, "deadzone", ft.deadzone);
+    cJSON_AddNumberToObject(ftj, "pan_kp", ft.pan_kp);
+    cJSON_AddNumberToObject(ftj, "tilt_kp", ft.tilt_kp);
+    cJSON_AddNumberToObject(ftj, "max_step_deg", ft.max_step_deg);
+    cJSON_AddNumberToObject(ftj, "smooth_alpha", ft.smooth_alpha);
+    cJSON_AddNumberToObject(ftj, "body_yaw_head_thresh", ft.body_yaw_head_thresh);
+    cJSON_AddNumberToObject(ftj, "body_yaw_kp", ft.body_yaw_kp);
+    cJSON_AddNumberToObject(ftj, "body_yaw_max_dps", ft.body_yaw_max_dps);
+    cJSON_AddNumberToObject(ftj, "scan_speed_dps", ft.scan_speed_dps);
+    cJSON_AddNumberToObject(ftj, "scan_range_deg", ft.scan_range_deg);
+    cJSON_AddNumberToObject(ftj, "wake_hold_ms", ft.wake_hold_ms);
+    cJSON_AddNumberToObject(ftj, "lost_hold_ms", ft.lost_hold_ms);
+    cJSON_AddNumberToObject(ftj, "lost_return_ms", ft.lost_return_ms);
+    cJSON_AddNumberToObject(ftj, "loop_delay_ms", ft.loop_delay_ms);
+    cJSON_AddItemToObject(root, "face_track", ftj);
+#endif
+
     return root;
 }
 
@@ -233,10 +271,12 @@ static void read_u8_if(const cJSON* obj, const char* key, uint8_t& out) {
     }
 }
 
-// GET / - Comprehensive Single-Page Web UI
+// GET / - Comprehensive Single-Page Web UI (gzipped in flash to save ~46 KB)
 static esp_err_t index_handler(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, HOVER_WEB_UI_HTML, strlen(HOVER_WEB_UI_HTML));
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    httpd_resp_send(req, reinterpret_cast<const char*>(HOVER_WEB_UI_HTML_GZ), HOVER_WEB_UI_HTML_GZ_LEN);
     return ESP_OK;
 }
 
@@ -382,6 +422,42 @@ static esp_err_t status_handler(httpd_req_t* req) {
     cJSON_AddNumberToObject(mcp_j, "tool_count", static_cast<double>(McpServer::GetInstance().GetPublicToolCount()));
     cJSON_AddItemToObject(root, "mcp", mcp_j);
 
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+    {
+        auto fts = hover_face_track_get_status();
+        cJSON* ftj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ftj, "initialized", fts.initialized);
+        cJSON_AddBoolToObject(ftj, "enabled", fts.enabled);
+        cJSON_AddBoolToObject(ftj, "wake_to_look", fts.wake_to_look);
+        cJSON_AddBoolToObject(ftj, "wake_active", fts.wake_active);
+        cJSON_AddBoolToObject(ftj, "scanning", fts.scanning);
+        cJSON_AddBoolToObject(ftj, "active", fts.active);
+        cJSON_AddBoolToObject(ftj, "camera_ok", fts.camera_ok);
+        cJSON_AddBoolToObject(ftj, "model_loaded", fts.model_loaded);
+        cJSON_AddBoolToObject(ftj, "detected", fts.detected);
+        cJSON_AddNumberToObject(ftj, "face_count", fts.face_count);
+        cJSON_AddNumberToObject(ftj, "x", fts.face_x);
+        cJSON_AddNumberToObject(ftj, "y", fts.face_y);
+        cJSON* box = cJSON_CreateArray();
+        cJSON_AddItemToArray(box, cJSON_CreateNumber(fts.box_x1));
+        cJSON_AddItemToArray(box, cJSON_CreateNumber(fts.box_y1));
+        cJSON_AddItemToArray(box, cJSON_CreateNumber(fts.box_x2));
+        cJSON_AddItemToArray(box, cJSON_CreateNumber(fts.box_y2));
+        cJSON_AddItemToObject(ftj, "box", box);
+        cJSON_AddNumberToObject(ftj, "w", fts.frame_w);
+        cJSON_AddNumberToObject(ftj, "h", fts.frame_h);
+        cJSON_AddNumberToObject(ftj, "score", fts.score);
+        cJSON_AddNumberToObject(ftj, "fps", fts.fps);
+        cJSON_AddNumberToObject(ftj, "infer_ms", fts.infer_ms);
+        cJSON_AddNumberToObject(ftj, "cmd_head", fts.cmd_head);
+        cJSON_AddNumberToObject(ftj, "cmd_pitch", fts.cmd_pitch);
+        cJSON_AddNumberToObject(ftj, "cmd_vyaw", fts.cmd_vyaw);
+        cJSON_AddNumberToObject(ftj, "frames", fts.frames_processed);
+        cJSON_AddNumberToObject(ftj, "faces", fts.faces_found);
+        cJSON_AddItemToObject(root, "face_track", ftj);
+    }
+#endif
+
     esp_err_t res = send_json(req, root);
     cJSON_Delete(root);
     return res;
@@ -484,6 +560,11 @@ static esp_err_t config_post_handler(httpd_req_t* req) {
         tune_dirty = true;
     }
 
+    if (cJSON* aud = cJSON_GetObjectItem(root, "audio"); cJSON_IsObject(aud)) {
+        read_u8_if(aud, "startup_sound", cfg.startup_sound_enable);
+        tune_dirty = true;
+    }
+
     if (tune_dirty) {
         HoverTuningApply(cfg);
         if (cJSON* sv = cJSON_GetObjectItem(root, "save"); cJSON_IsTrue(sv)) {
@@ -550,6 +631,47 @@ static esp_err_t config_post_handler(httpd_req_t* req) {
         hover_espnow_set_config(rc, true);
     }
 
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+    if (cJSON* ftj = cJSON_GetObjectItem(root, "face_track"); cJSON_IsObject(ftj)) {
+        auto ft = hover_face_track_get_config();
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "enabled"); cJSON_IsBool(it)) ft.enabled = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "wake_to_look"); cJSON_IsBool(it)) ft.wake_to_look = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "wake_search_scan"); cJSON_IsBool(it)) ft.wake_search_scan = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "pan_enabled"); cJSON_IsBool(it)) ft.pan_enabled = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "tilt_enabled"); cJSON_IsBool(it)) ft.tilt_enabled = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "body_yaw_follow"); cJSON_IsBool(it)) ft.body_yaw_follow = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "invert_pan"); cJSON_IsBool(it)) ft.invert_pan = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "invert_tilt"); cJSON_IsBool(it)) ft.invert_tilt = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "cam_hmirror"); cJSON_IsBool(it)) ft.cam_hmirror = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "cam_vflip"); cJSON_IsBool(it)) ft.cam_vflip = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "cam_swap_bytes"); cJSON_IsBool(it)) ft.cam_swap_bytes = cJSON_IsTrue(it);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "return_center"); cJSON_IsBool(it)) ft.return_center = cJSON_IsTrue(it);
+        read_float_if(ftj, "score_thresh", ft.score_thresh);
+        read_float_if(ftj, "deadzone", ft.deadzone);
+        read_float_if(ftj, "pan_kp", ft.pan_kp);
+        read_float_if(ftj, "tilt_kp", ft.tilt_kp);
+        read_float_if(ftj, "max_step_deg", ft.max_step_deg);
+        read_float_if(ftj, "smooth_alpha", ft.smooth_alpha);
+        read_float_if(ftj, "body_yaw_head_thresh", ft.body_yaw_head_thresh);
+        read_float_if(ftj, "body_yaw_kp", ft.body_yaw_kp);
+        read_float_if(ftj, "body_yaw_max_dps", ft.body_yaw_max_dps);
+        read_float_if(ftj, "scan_speed_dps", ft.scan_speed_dps);
+        read_float_if(ftj, "scan_range_deg", ft.scan_range_deg);
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "wake_hold_ms"); cJSON_IsNumber(it)) ft.wake_hold_ms = it->valueint;
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "lost_hold_ms"); cJSON_IsNumber(it)) ft.lost_hold_ms = it->valueint;
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "lost_return_ms"); cJSON_IsNumber(it)) ft.lost_return_ms = it->valueint;
+        if (cJSON* it = cJSON_GetObjectItem(ftj, "loop_delay_ms"); cJSON_IsNumber(it)) ft.loop_delay_ms = it->valueint;
+        if (ft.enabled) {
+            HoverSetHeadSweep(false);
+        }
+        bool save = true;
+        if (cJSON* sv = cJSON_GetObjectItem(root, "save"); cJSON_IsBool(sv)) {
+            save = cJSON_IsTrue(sv);
+        }
+        hover_face_track_set_config(ft, save);
+    }
+#endif
+
     cJSON_Delete(root);
 
     cJSON* resp = cJSON_CreateObject();
@@ -610,6 +732,7 @@ static esp_err_t control_handler(httpd_req_t* req) {
     }
     if (cJSON* it = cJSON_GetObjectItem(root, "stop"); cJSON_IsTrue(it)) {
         HoverClearDriveCommand(HOVER_DRIVE_SRC_WEB);
+        HoverClearDriveCommand(HOVER_DRIVE_SRC_TRACK);
     }
     if (cJSON* drv = cJSON_GetObjectItem(root, "drive"); cJSON_IsObject(drv)) {
         float cmd_vx = 0.0f, cmd_vyaw = 0.0f;
@@ -629,8 +752,23 @@ static esp_err_t control_handler(httpd_req_t* req) {
         target_head_pos = Clip((float)it->valuedouble, t.head_min_deg, t.head_max_deg);
     }
     if (cJSON* it = cJSON_GetObjectItem(root, "head_sweep"); cJSON_IsBool(it)) {
-        HoverSetHeadSweep(cJSON_IsTrue(it));
+        bool sw = cJSON_IsTrue(it);
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+        if (sw) {
+            hover_face_track_set_enabled(false, false);
+        }
+#endif
+        HoverSetHeadSweep(sw);
     }
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+    if (cJSON* it = cJSON_GetObjectItem(root, "face_track"); cJSON_IsBool(it)) {
+        bool en = cJSON_IsTrue(it);
+        if (en) {
+            HoverSetHeadSweep(false);
+        }
+        hover_face_track_set_enabled(en, false);
+    }
+#endif
     if (cJSON* it = cJSON_GetObjectItem(root, "move_cm"); cJSON_IsNumber(it)) {
         if (!HoverIsEStop()) {
             stable_pos += static_cast<float>(it->valuedouble) / 100.0f;
@@ -836,6 +974,24 @@ static esp_err_t mcp_options_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+// GET /api/camera/snapshot - Latest GC0308 camera frame as JPEG
+static esp_err_t camera_snapshot_handler(httpd_req_t* req) {
+    uint8_t* jpg_buf = nullptr;
+    size_t jpg_len = 0;
+    if (!hover_face_track_capture_jpeg(&jpg_buf, &jpg_len, 70) || !jpg_buf || jpg_len == 0) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"Camera snapshot unavailable\"}");
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t res = httpd_resp_send(req, reinterpret_cast<const char*>(jpg_buf), jpg_len);
+    free(jpg_buf);
+    return res;
+}
+
 void hover_debug_server_start(void) {
     if (server != NULL) {
         ESP_LOGW(TAG, "Web server already running");
@@ -844,8 +1000,8 @@ void hover_debug_server_start(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 16;
-    config.stack_size = 8192;
+    config.max_uri_handlers = 20;
+    config.stack_size = 6144;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 3;
@@ -857,19 +1013,20 @@ void hover_debug_server_start(void) {
     }
 
     const httpd_uri_t uris[] = {
-        { .uri = "/",                .method = HTTP_GET,     .handler = index_handler },
-        { .uri = "/api/status",      .method = HTTP_GET,     .handler = status_handler },
-        { .uri = "/api/config",      .method = HTTP_GET,     .handler = config_get_handler },
-        { .uri = "/api/config",      .method = HTTP_POST,    .handler = config_post_handler },
-        { .uri = "/api/config/save", .method = HTTP_POST,    .handler = config_save_handler },
-        { .uri = "/api/config/reset",.method = HTTP_POST,    .handler = config_reset_handler },
-        { .uri = "/api/control",     .method = HTTP_POST,    .handler = control_handler },
-        { .uri = "/api/data",        .method = HTTP_GET,     .handler = data_handler },
-        { .uri = "/api/set",         .method = HTTP_GET,     .handler = set_handler },
-        { .uri = "/mcp",             .method = HTTP_POST,    .handler = mcp_post_handler },
-        { .uri = "/mcp",             .method = HTTP_GET,     .handler = mcp_get_handler },
-        { .uri = "/mcp",             .method = HTTP_DELETE,  .handler = mcp_delete_handler },
-        { .uri = "/mcp",             .method = HTTP_OPTIONS, .handler = mcp_options_handler },
+        { .uri = "/",                   .method = HTTP_GET,     .handler = index_handler },
+        { .uri = "/api/status",         .method = HTTP_GET,     .handler = status_handler },
+        { .uri = "/api/config",         .method = HTTP_GET,     .handler = config_get_handler },
+        { .uri = "/api/config",         .method = HTTP_POST,    .handler = config_post_handler },
+        { .uri = "/api/config/save",    .method = HTTP_POST,    .handler = config_save_handler },
+        { .uri = "/api/config/reset",   .method = HTTP_POST,    .handler = config_reset_handler },
+        { .uri = "/api/control",        .method = HTTP_POST,    .handler = control_handler },
+        { .uri = "/api/camera/snapshot",.method = HTTP_GET,     .handler = camera_snapshot_handler },
+        { .uri = "/api/data",           .method = HTTP_GET,     .handler = data_handler },
+        { .uri = "/api/set",            .method = HTTP_GET,     .handler = set_handler },
+        { .uri = "/mcp",                .method = HTTP_POST,    .handler = mcp_post_handler },
+        { .uri = "/mcp",                .method = HTTP_GET,     .handler = mcp_get_handler },
+        { .uri = "/mcp",                .method = HTTP_DELETE,  .handler = mcp_delete_handler },
+        { .uri = "/mcp",                .method = HTTP_OPTIONS, .handler = mcp_options_handler },
     };
 
     for (const auto& u : uris) {

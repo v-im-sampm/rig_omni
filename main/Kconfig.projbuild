@@ -261,4 +261,13 @@ config HOVER_ENABLE_ESPNOW
         Enable the ESP-NOW remote control receiver compatible with forgevolt/Transmitter
         (RCProtocol v1 / ESPNowUtilities v1).
 
+config HOVER_ENABLE_FACE_TRACKING
+    bool "Enable On-Device Face Tracking (ESP-DL)"
+    depends on BOARD_TYPE_HOVER && SPIRAM
+    default y
+    help
+        Run on-device ESP-DL human face detection on the GC0308 camera to track
+        faces with the head pan servo, gimbal pitch (in gimbal mode), and
+        optional body yaw follow (in balancing car mode).
+
 endmenu

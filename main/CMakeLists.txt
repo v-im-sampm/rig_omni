@@ -120,6 +120,9 @@ if(CONFIG_BOARD_TYPE_PUPPY)
     rig_board("puppy" "RIG-Puppy" "rig-puppy")
 elseif(CONFIG_BOARD_TYPE_HOVER)
     rig_board("hover" "RIG-Hover" "rig-hover")
+    # Hover uses EmoteDisplay (SPIFFS cbin fonts), not LVGL built-in fonts; use tiny stub font to save ~118 KB flash
+    set(BUILTIN_TEXT_FONT font_puhui_test_20_4)
+    set(BUILTIN_ICON_FONT font_puhui_test_20_4)
 elseif(CONFIG_BOARD_TYPE_ARM)
     rig_board("arm" "RIG-Arm" "rig-arm")
 elseif(CONFIG_BOARD_TYPE_TARS)
@@ -176,6 +179,7 @@ if (CONFIG_USE_MICRO_WAKE_WORD)
 endif ()
 if (CONFIG_USE_WYOMING_PROTOCOL)
     list(APPEND SOURCES "protocols/wyoming_protocol.cc")
+    list(REMOVE_ITEM SOURCES "protocols/mqtt_protocol.cc" "protocols/websocket_protocol.cc")
 endif ()
 if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
     list(APPEND SOURCES "boards/common/blufi.cpp")
@@ -253,6 +257,26 @@ endif()
 # Include Esp32Camera if target is ESP32S3
 if(CONFIG_IDF_TARGET_ESP32S3)
     list(APPEND SOURCES "boards/common/esp32_camera.cc")
+endif()
+
+# Trim unused cellular modem, USB RNDIS, esp_video, JPEG decoder, and external codec drivers on RIG-Hover
+# (Hover uses Wi-Fi + direct I2S NoAudioCodecSimplex + esp32-camera + EmoteDisplay)
+if(CONFIG_BOARD_TYPE_HOVER)
+    list(REMOVE_ITEM SOURCES
+        "boards/common/ml307_board.cc"
+        "boards/common/nt26_board.cc"
+        "boards/common/dual_network_board.cc"
+        "boards/common/rndis_board.cc"
+        "boards/common/esp_video.cc"
+        "display/lvgl_display/jpg/jpeg_to_image.c"
+        "display/lvgl_display/gif/lvgl_gif.cc"
+        "display/lvgl_display/gif/gifdec.c"
+        "audio/codecs/box_audio_codec.cc"
+        "audio/codecs/es8311_audio_codec.cc"
+        "audio/codecs/es8374_audio_codec.cc"
+        "audio/codecs/es8388_audio_codec.cc"
+        "audio/codecs/es8389_audio_codec.cc"
+    )
 endif()
 
 idf_component_register(SRCS ${SOURCES}

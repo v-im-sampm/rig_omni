@@ -92,7 +92,8 @@ typedef struct
     float head_center_raw;      // EM3 raw center position (default 1500.0)
     float head_ticks_per_deg;   // EM3 raw ticks per degree (default 10.0)
     int16_t head_speed;         // EM3 servo velocity setting (default 1300)
-    int16_t head_pad;
+    uint8_t startup_sound_enable;  // Play startup sound on boot (0=muted, 1=enabled)
+    uint8_t head_pad;
     float head_min_deg;         // Minimum head angle (deg, default -75.0)
     float head_max_deg;         // Maximum head angle (deg, default +75.0)
     float head_smooth_alpha;    // Exponential smoothing alpha [0.02..1.0]
@@ -100,10 +101,12 @@ typedef struct
     float head_turn_look_gain;  // Auto-look into turns (deg per deg/s of vyaw)
 } HoverTuningConfig;
 
-// Drive command source IDs for multi-source arbitration
+// Drive command source IDs for multi-source arbitration (higher index = higher priority)
 enum HoverDriveSource {
-    HOVER_DRIVE_SRC_WEB    = 0,
-    HOVER_DRIVE_SRC_ESPNOW = 1,
+    HOVER_DRIVE_SRC_TRACK  = 0,  // Autonomous face tracking (lowest priority)
+    HOVER_DRIVE_SRC_WEB    = 1,  // Web UI joystick / keyboard
+    HOVER_DRIVE_SRC_ESPNOW = 2,  // Physical ESP-NOW transmitter (highest priority)
+    HOVER_DRIVE_SRC_COUNT  = 3,
 };
 
 void robot_control();
@@ -112,6 +115,7 @@ void lulu_ble_on_rx_bytes(const uint8_t* data, size_t len);
 void InitializeController();
 void SetControlMode(int mode);
 bool SetGimbalPitch(float angle, bool relative);
+bool SetGimbalPitchQuiet(float angle, bool relative);
 
 // Tuning & control API
 HoverTuningConfig& GetHoverTuning();
@@ -126,6 +130,7 @@ bool HoverIsEStop();
 void HoverCapturePitchZero();
 void HoverSetDriveCommand(int source, float cmd_vx, float cmd_vyaw);
 void HoverClearDriveCommand(int source);
+bool HoverIsManualDriveActive();
 void HoverSetHeadSweep(bool enable);
 bool HoverIsHeadSweepActive();
 

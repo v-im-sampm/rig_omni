@@ -91,7 +91,7 @@ static uint8_t g_last_head_torque = 1;
 static std::atomic<int> g_estop_head_disable_retries{0};
 static std::atomic<bool> g_estop_resume_sync{false};
 
-// Multi-source drive arbitration (Web UI & ESP-NOW)
+// Multi-source drive arbitration (Track < Web UI < ESP-NOW)
 struct DriveSlot {
     float vx = 0.0f;
     float vyaw = 0.0f;
@@ -99,7 +99,7 @@ struct DriveSlot {
     bool active = false;
 };
 static portMUX_TYPE g_drive_mux = portMUX_INITIALIZER_UNLOCKED;
-static DriveSlot g_drive_slots[2];
+static DriveSlot g_drive_slots[HOVER_DRIVE_SRC_COUNT];
 static float g_smoothed_vx = 0.0f;
 static float g_smoothed_vyaw = 0.0f;
 static bool g_was_driving = false;
@@ -178,6 +178,7 @@ void HoverTuningLoadDefaults(HoverTuningConfig& cfg) {
     cfg.head_center_raw = 1500.0f;
     cfg.head_ticks_per_deg = 10.0f;
     cfg.head_speed = 1300;
+    cfg.startup_sound_enable = 0;  // Muted by default (configurable in Web UI)
     cfg.head_min_deg = -75.0f;
     cfg.head_max_deg = 75.0f;
     cfg.head_smooth_alpha = 0.35f;
@@ -307,7 +308,7 @@ void HoverSetEStop(bool estop) {
     const bool was_estop = g_estop.exchange(estop, std::memory_order_acq_rel);
     if (estop) {
         portENTER_CRITICAL(&g_drive_mux);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < HOVER_DRIVE_SRC_COUNT; ++i) {
             g_drive_slots[i].vx = 0.0f;
             g_drive_slots[i].vyaw = 0.0f;
             g_drive_slots[i].active = false;
@@ -351,7 +352,7 @@ void HoverCapturePitchZero() {
 }
 
 void HoverSetDriveCommand(int source, float cmd_vx, float cmd_vyaw) {
-    if (source < 0 || source >= 2) return;
+    if (source < 0 || source >= HOVER_DRIVE_SRC_COUNT) return;
     if (g_estop.load(std::memory_order_acquire)) {
         HoverClearDriveCommand(source);
         return;
@@ -368,12 +369,26 @@ void HoverSetDriveCommand(int source, float cmd_vx, float cmd_vyaw) {
 }
 
 void HoverClearDriveCommand(int source) {
-    if (source < 0 || source >= 2) return;
+    if (source < 0 || source >= HOVER_DRIVE_SRC_COUNT) return;
     portENTER_CRITICAL(&g_drive_mux);
     g_drive_slots[source].vx = 0.0f;
     g_drive_slots[source].vyaw = 0.0f;
     g_drive_slots[source].active = false;
     portEXIT_CRITICAL(&g_drive_mux);
+}
+
+bool HoverIsManualDriveActive() {
+    const int64_t now_us = esp_timer_get_time();
+    bool active = false;
+    portENTER_CRITICAL(&g_drive_mux);
+    for (int src = HOVER_DRIVE_SRC_ESPNOW; src >= HOVER_DRIVE_SRC_WEB; --src) {
+        if (g_drive_slots[src].active && (now_us - g_drive_slots[src].updated_us <= kDriveTimeoutUs)) {
+            active = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&g_drive_mux);
+    return active;
 }
 
 void HoverSetHeadSweep(bool enable) {
@@ -411,7 +426,7 @@ void SetControlMode(int mode) {
     }
 }
 
-bool SetGimbalPitch(float angle, bool relative) {
+bool SetGimbalPitchQuiet(float angle, bool relative) {
     if (control_mode != 1) {
         return false;
     }
@@ -420,6 +435,13 @@ bool SetGimbalPitch(float angle, bool relative) {
     float next = relative ? (gimbal_pitch_target + cmd) : cmd;
     gimbal_pitch_target = Clip(next, -45.0f, 45.0f);
     gimbal_pitch_latched = true;
+    return true;
+}
+
+bool SetGimbalPitch(float angle, bool relative) {
+    if (!SetGimbalPitchQuiet(angle, relative)) {
+        return false;
+    }
     ESP_LOGW(ROBOT_TAG, "gimbal pitch=%.1f", gimbal_pitch_target);
     return true;
 }
@@ -434,13 +456,13 @@ static void update_drive_inputs(float dt_sec, int64_t now_us) {
         return;
     }
 
-    // Priority: active ESP-NOW overrides Web UI; deadman clears stale sources
+    // Priority: active ESP-NOW > Web UI > autonomous Track; deadman clears stale sources
     float req_vx = 0.0f;
     float req_vyaw = 0.0f;
     bool any_remote = false;
 
     portENTER_CRITICAL(&g_drive_mux);
-    for (int src = HOVER_DRIVE_SRC_ESPNOW; src >= HOVER_DRIVE_SRC_WEB; --src) {
+    for (int src = HOVER_DRIVE_SRC_ESPNOW; src >= HOVER_DRIVE_SRC_TRACK; --src) {
         if (g_drive_slots[src].active) {
             if (now_us - g_drive_slots[src].updated_us > kDriveTimeoutUs) {
                 g_drive_slots[src].active = false;

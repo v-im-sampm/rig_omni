@@ -30,6 +30,7 @@
 #include "imu.h"
 #include "hover_debug_server.h"
 #include "hover_espnow.h"
+#include "hover_face_track.h"
 
 #define TAG "HOVER"
 
@@ -452,10 +453,59 @@ private:
             }), [](const PropertyList& properties) -> ReturnValue {
                 bool estop = properties["estop"].value<bool>();
                 HoverClearDriveCommand(HOVER_DRIVE_SRC_WEB);
+                HoverClearDriveCommand(HOVER_DRIVE_SRC_TRACK);
                 HoverSetHeadSweep(false);
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+                hover_face_track_set_enabled(false, false);
+#endif
                 HoverSetEStop(estop);
                 return estop ? std::string("Emergency stop engaged") : std::string("Robot stopped");
             });
+
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+        mcp_server.AddTool("self.robot.set_tracking",
+            "Enable or disable on-device camera face tracking and Wake-to-Look mode (auto-tracks and scans for the speaker during voice conversations).",
+            PropertyList({
+                Property("enabled", kPropertyTypeBoolean),
+                Property("body_yaw_follow", kPropertyTypeBoolean, true),
+                Property("wake_to_look", kPropertyTypeBoolean, true),
+            }), [](const PropertyList& properties) -> ReturnValue {
+                bool enabled = properties["enabled"].value<bool>();
+                bool yaw_follow = properties["body_yaw_follow"].value<bool>();
+                bool wake_look = properties["wake_to_look"].value<bool>();
+                auto cfg = hover_face_track_get_config();
+                cfg.enabled = enabled;
+                cfg.body_yaw_follow = yaw_follow;
+                cfg.wake_to_look = wake_look;
+                if (enabled) {
+                    HoverSetHeadSweep(false);
+                }
+                hover_face_track_set_config(cfg, false);
+                char buf[128];
+                snprintf(buf, sizeof(buf), "Face tracking %s (wake_to_look=%s, body_yaw_follow=%s)",
+                         enabled ? "enabled" : "disabled",
+                         wake_look ? "on" : "off",
+                         yaw_follow ? "on" : "off");
+                return std::string(buf);
+            });
+
+        mcp_server.AddTool("self.robot.tracking_status",
+            "Query on-device face tracking state, Wake-to-Look/scan state, face detection position, and FPS.",
+            PropertyList(std::vector<Property>{}), [](const PropertyList& properties) -> ReturnValue {
+                auto st = hover_face_track_get_status();
+                char buf[200];
+                snprintf(buf, sizeof(buf),
+                         "tracking=%s, wake_to_look=%s (wake_active=%s, scanning=%s), camera=%s, detected=%s (count=%d, x=%.2f, y=%.2f, score=%.2f), fps=%.1f (%.0fms)",
+                         st.enabled ? "on" : "off",
+                         st.wake_to_look ? "on" : "off",
+                         st.wake_active ? "yes" : "no",
+                         st.scanning ? "yes" : "no",
+                         st.camera_ok ? "ok" : "unavailable",
+                         st.detected ? "yes" : "no",
+                         st.face_count, st.face_x, st.face_y, st.score, st.fps, st.infer_ms);
+                return std::string(buf);
+            });
+#endif
 
         mcp_server.AddTool("self.robot.play_sound",
             "Play an onboard robot sound effect. Valid sounds: 'startup' (Bubble Bot), 'chime' (Quantum Spark), 'success', 'popup'.",
@@ -541,6 +591,10 @@ public:
         }, "imu_task", 4096, this, 12, &imu_task_handle_, 1);
         ESP_LOGI(TAG, "IMU control tasks created");
 
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+        hover_face_track_start();
+#endif
+
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -591,6 +645,13 @@ public:
         cJSON_AddStringToObject(hover, "mode", control_mode == 1 ? "gimbal" : "car");
         cJSON_AddNumberToObject(hover, "head_angle", q_head);
         cJSON_AddBoolToObject(hover, "estop", HoverIsEStop());
+#if CONFIG_HOVER_ENABLE_FACE_TRACKING
+        {
+            auto fts = hover_face_track_get_status();
+            cJSON_AddBoolToObject(hover, "face_tracking", fts.enabled);
+            cJSON_AddBoolToObject(hover, "face_detected", fts.detected);
+        }
+#endif
         int batt_pct = 0;
         bool chg = false, dis = false;
         if (GetBatteryLevel(batt_pct, chg, dis)) {
@@ -608,10 +669,13 @@ public:
     }
 
     virtual void OnStartup() override {
-
         display_->SetEmotion("launch");
-        Application::GetInstance().PlaySound(STARTUP_SOUND);
-        ESP_LOGI(TAG, "Boot animation: launch + startup sound");
+        if (GetHoverTuning().startup_sound_enable) {
+            Application::GetInstance().PlaySound(STARTUP_SOUND);
+            ESP_LOGI(TAG, "Boot animation: launch + startup sound");
+        } else {
+            ESP_LOGI(TAG, "Boot animation: launch (startup sound muted)");
+        }
     }
 
     virtual void OnInitializationComplete() override {

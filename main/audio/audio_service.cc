@@ -38,9 +38,11 @@ AudioService::~AudioService() {
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
     }
+#if !CONFIG_USE_WYOMING_PROTOCOL
     if (opus_encoder_ != nullptr) {
         esp_opus_enc_close(opus_encoder_);
     }
+#endif
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_close(opus_decoder_);
     }
@@ -68,6 +70,12 @@ void AudioService::Initialize(AudioCodec* codec) {
         decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
         decoder_frame_size_ = decoder_sample_rate_ / 1000 * OPUS_FRAME_DURATION_MS;
     }
+#if CONFIG_USE_WYOMING_PROTOCOL
+    // Wyoming streams raw 16 kHz PCM; skip linking/opening the unused Opus encoder (~120 KB flash + RAM)
+    encoder_sample_rate_ = 16000;
+    encoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
+    encoder_frame_size_ = (16000 / 1000) * OPUS_FRAME_DURATION_MS;
+#else
     esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
     ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &opus_encoder_);
     if (opus_encoder_ == nullptr) {
@@ -78,6 +86,7 @@ void AudioService::Initialize(AudioCodec* codec) {
         esp_opus_enc_get_frame_size(opus_encoder_, &encoder_frame_size_, &encoder_outbuf_size_);
         encoder_frame_size_ = encoder_frame_size_ / sizeof(int16_t);
     }
+#endif
 
     if (codec->input_sample_rate() != 16000) {
         esp_ae_rate_cvt_cfg_t input_resampler_cfg = RATE_CVT_CFG(
@@ -534,6 +543,7 @@ void AudioService::OpusCodecTask() {
                     callbacks_.on_send_queue_available();
                 }
                 debug_statistics_.encode_count++;
+#if !CONFIG_USE_WYOMING_PROTOCOL
             } else if (opus_encoder_ != nullptr && task->pcm.size() == encoder_frame_size_) {
                 std::vector<uint8_t> buf(encoder_outbuf_size_);
                 esp_audio_enc_in_frame_t in = {
@@ -565,6 +575,7 @@ void AudioService::OpusCodecTask() {
                 } else {
                     ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
                 }
+#endif
             } else {
                 ESP_LOGE(TAG, "Failed to encode audio: encoder not configured or invalid frame size (got %u, expected %u)",
                          task->pcm.size(), encoder_frame_size_);
