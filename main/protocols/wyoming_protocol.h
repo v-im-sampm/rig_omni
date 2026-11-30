@@ -7,6 +7,7 @@
 #include <freertos/task.h>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -21,6 +22,13 @@ public:
         kLocalWakeWord = 2,  // On-device microWakeWord detection (starts pipeline at ASR on local trigger)
     };
 
+    struct SmartListenConfig {
+        bool enabled = true;           // Chime guard + patient pre-speech wait + adaptive pause endpointing
+        int wait_timeout_ms = 8000;    // Max wait after wake chime for speech to begin (3000-15000 ms)
+        int silence_timeout_ms = 1800; // Base end-of-speech pause (600-4000 ms; auto-extends on hesitation)
+        int max_listen_ms = 25000;     // Hard cap on active utterance duration (10000-45000 ms)
+    };
+
     struct StatusSnapshot {
         bool running = false;
         bool ha_connected = false;
@@ -33,6 +41,9 @@ public:
 #else
         WakeMode wake_mode = WakeMode::kHaWakeWord;
 #endif
+        SmartListenConfig smart_listen;
+        float noise_floor_rms = 0.0f;
+        int adaptive_silence_ms = 0;
         std::string name;
         std::string area;
         std::string hostname;
@@ -68,6 +79,8 @@ public:
     bool IsHaConnected() const { return active_fd_.load() >= 0; }
     bool IsSatelliteRunning() const { return satellite_running_.load(); }
     bool UpdateConfig(const std::string& name, const std::string& area, int port, WakeMode wake_mode);
+    SmartListenConfig GetSmartListenConfig() const;
+    bool UpdateSmartListenConfig(const SmartListenConfig& cfg);
     void TriggerListen();
     void NotifyLocalWakeWord(const std::string& wake_word);
 
@@ -97,13 +110,30 @@ private:
                    const uint8_t* payload = nullptr, size_t payload_len = 0);
     bool SendAll(int fd, const uint8_t* data, size_t len);
 
+    enum class SmartListenState : uint8_t {
+        kIdle = 0,
+        kWaitChime = 1,       // Waiting for wake chime playback + acoustic decay tail
+        kWaitSpeech = 2,      // Patiently waiting up to wait_timeout_ms for speech onset
+        kCapturingSpeech = 3, // Streaming to HA with mid-sentence pause compaction & adaptive endpointing
+    };
+
     // Event builders/senders
     void SendInfo(int fd);
     void SendPong(int fd, const char* text);
     void SendPlayed(int fd);
     void StartPipelineLocked(bool ha_wake_mode);
+    bool SendRawPcmChunk(int fd, const uint8_t* payload, size_t payload_len,
+                         int rate, int width, int channels);
     void CheckTtsPlaybackComplete();
     void CheckPendingPipelineRestart();
+
+    // Smart listening & adaptive endpointing helpers
+    void ResetSmartListenState();
+    void ResetSmartListenStateLocked();
+    bool HandleSmartAudioFrame(std::unique_ptr<AudioStreamPacket> packet);
+    void FinishSmartCaptureLocked(int fd, const char* reason);
+    int ComputeAdaptiveSilenceMsLocked(const SmartListenConfig& cfg) const;
+    void CheckSmartListenTimeout();
 
     // Helpers
     void EmitSyntheticJson(const char* json_str);
@@ -116,11 +146,34 @@ private:
     std::string area_;
     std::string hostname_;
     int port_ = 10700;
+    SmartListenConfig smart_cfg_;
 #if CONFIG_USE_MICRO_WAKE_WORD
     std::atomic<WakeMode> wake_mode_{WakeMode::kLocalWakeWord};
 #else
     std::atomic<WakeMode> wake_mode_{WakeMode::kHaWakeWord};
 #endif
+
+    // Smart listening state (protected by smart_mutex_; lock ordering: smart_mutex_ -> leaf locks)
+    std::mutex smart_mutex_;
+    std::atomic<bool> smart_listen_active_{false};
+    SmartListenState smart_state_ = SmartListenState::kIdle;
+    std::string pending_wake_word_;
+    int64_t chime_wait_start_us_ = 0;
+    int64_t chime_empty_since_us_ = 0;
+    bool chime_saw_playback_ = false;
+    int64_t wait_speech_start_us_ = 0;
+    int64_t capture_start_us_ = 0;
+    int onset_speech_frames_ = 0;
+    int active_speech_ms_ = 0;
+    int silence_run_ms_ = 0;
+    int sent_pause_ms_ = 0;
+    int pause_count_ = 0;
+    float noise_floor_rms_ = 120.0f;
+    int noise_floor_frames_ = 0;
+    std::deque<std::unique_ptr<AudioStreamPacket>> preroll_frames_;
+    std::unique_ptr<AudioStreamPacket> pause_resume_frame_;
+    std::atomic<float> last_noise_floor_rms_{0.0f};
+    std::atomic<int> last_adaptive_silence_ms_{0};
 
     // Runtime status (protected by status_mutex_)
     mutable std::mutex status_mutex_;

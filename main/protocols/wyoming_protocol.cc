@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <errno.h>
 
@@ -39,6 +40,44 @@ constexpr size_t kMaxDataLen = 16384;
 constexpr size_t kMaxPayloadLen = 65536;
 constexpr int kIoTimeoutMs = 2000;
 constexpr int64_t kPlaybackTailUs = 180LL * 1000;  // 180ms I2S DMA drain tail
+
+// Smart listening & adaptive endpointing constants
+constexpr int64_t kChimeArmGraceUs = 160LL * 1000;       // Wait up to 160ms for chime playback to enqueue
+constexpr int64_t kChimeDecayTailUs = 220LL * 1000;      // Acoustic decay tail after wake chime drains
+constexpr int64_t kChimeMaxDecayTailUs = 450LL * 1000;   // Max post-chime guard if user speaks immediately
+constexpr size_t kMaxPrerollFrames = 12;                 // 12 x 60ms = 720ms pre-roll (warms HA VAD & preserves opening consonant)
+constexpr int kMaxStreamedPauseMs = 180;                 // Stream at most 180ms of silence during mid-sentence pauses (+60ms resume = 240ms < HA Aggressive 250ms)
+constexpr int kHesitationPauseMs = 480;                  // Pause >= 480ms before resuming counts as a hesitation/thinking pause
+constexpr int kTrailingSilenceFrames = 3;                // 180ms extra trailing silence before audio-stop (~360ms total tail for Whisper)
+
+float ComputeFrameRms(const uint8_t* payload, size_t len, float& out_zcr) {
+    const size_t n = len / sizeof(int16_t);
+    if (n == 0) {
+        out_zcr = 0.0f;
+        return 0.0f;
+    }
+    const auto* samples = reinterpret_cast<const int16_t*>(payload);
+    double sum_sq = 0.0;
+    size_t crossings = 0;
+    int16_t prev = samples[0];
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t s = samples[i];
+        sum_sq += static_cast<double>(s) * static_cast<double>(s);
+        if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) {
+            ++crossings;
+        }
+        prev = static_cast<int16_t>(s);
+    }
+    out_zcr = static_cast<float>(crossings) / static_cast<float>(n);
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n)));
+}
+
+WyomingProtocol::SmartListenConfig ClampSmartConfig(WyomingProtocol::SmartListenConfig cfg) {
+    cfg.wait_timeout_ms = std::clamp(cfg.wait_timeout_ms, 3000, 15000);
+    cfg.silence_timeout_ms = std::clamp(cfg.silence_timeout_ms, 600, 4000);
+    cfg.max_listen_ms = std::clamp(cfg.max_listen_ms, 10000, 45000);
+    return cfg;
+}
 
 WyomingProtocol* g_active_wyoming = nullptr;
 
@@ -162,6 +201,13 @@ void WyomingProtocol::LoadConfigFromNvs() {
         wake_mode_.store(kDefaultWakeMode);
     }
     hostname_ = MakeSafeHostname(name_);
+
+    SmartListenConfig scfg;
+    scfg.enabled = settings.GetInt("smart_vad", 1) != 0;
+    scfg.wait_timeout_ms = settings.GetInt("wait_ms", scfg.wait_timeout_ms);
+    scfg.silence_timeout_ms = settings.GetInt("sil_ms", scfg.silence_timeout_ms);
+    scfg.max_listen_ms = settings.GetInt("max_ms", scfg.max_listen_ms);
+    smart_cfg_ = ClampSmartConfig(scfg);
 }
 
 void WyomingProtocol::SaveConfigToNvs() {
@@ -171,6 +217,10 @@ void WyomingProtocol::SaveConfigToNvs() {
     settings.SetString("area", area_);
     settings.SetInt("port", port_);
     settings.SetInt("wake_mode", static_cast<int>(wake_mode_.load()));
+    settings.SetInt("smart_vad", smart_cfg_.enabled ? 1 : 0);
+    settings.SetInt("wait_ms", smart_cfg_.wait_timeout_ms);
+    settings.SetInt("sil_ms", smart_cfg_.silence_timeout_ms);
+    settings.SetInt("max_ms", smart_cfg_.max_listen_ms);
 }
 
 void WyomingProtocol::StartMdns() {
@@ -292,6 +342,7 @@ bool WyomingProtocol::OpenAudioChannel() {
 
 void WyomingProtocol::CloseAudioChannel(bool send_goodbye) {
     int fd = active_fd_.load();
+    ResetSmartListenState();
     pipeline_active_.store(false);
     pending_pipeline_restart_us_.store(0);
     if (streaming_mic_.exchange(false) && send_goodbye && fd >= 0) {
@@ -306,7 +357,8 @@ void WyomingProtocol::CloseAudioChannel(bool send_goodbye) {
 }
 
 bool WyomingProtocol::IsAudioChannelOpened() const {
-    return active_fd_.load() >= 0 && satellite_running_.load() && streaming_mic_.load();
+    return active_fd_.load() >= 0 && satellite_running_.load() &&
+           (streaming_mic_.load() || smart_listen_active_.load());
 }
 
 void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
@@ -322,11 +374,30 @@ void WyomingProtocol::SendStartListening(ListeningMode /*mode*/) {
         // scheduled after 'played' / 'error' to let HA finish RUN_END cleanly.
         return;
     }
+
+    const auto scfg = GetSmartListenConfig();
+    if (!ha_wake && scfg.enabled) {
+        std::lock_guard<std::mutex> lock(smart_mutex_);
+        ResetSmartListenStateLocked();
+        smart_state_ = SmartListenState::kWaitChime;
+        smart_listen_active_.store(true);
+        chime_wait_start_us_ = esp_timer_get_time();
+        chime_empty_since_us_ = 0;
+        chime_saw_playback_ = !Application::GetInstance().GetAudioService().IsPlaybackEmpty();
+        last_adaptive_silence_ms_.store(scfg.silence_timeout_ms);
+        SetStateString("Listening (Chime)");
+        ESP_LOGI(TAG, "Smart listen started (wait=%dms, sil=%dms, max=%dms)",
+                 scfg.wait_timeout_ms, scfg.silence_timeout_ms, scfg.max_listen_ms);
+        return;
+    }
+
+    ResetSmartListenState();
     StartPipelineLocked(ha_wake);
 }
 
 void WyomingProtocol::SendStopListening() {
     int fd = active_fd_.load();
+    ResetSmartListenState();
     pipeline_active_.store(false);
     pending_pipeline_restart_us_.store(0);
     if (streaming_mic_.exchange(false) && fd >= 0) {
@@ -348,19 +419,11 @@ void WyomingProtocol::SendAbortSpeaking(AbortReason /*reason*/) {
     }
 }
 
-bool WyomingProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
-    if (!packet || packet->payload.empty()) {
-        return true;
+bool WyomingProtocol::SendRawPcmChunk(int fd, const uint8_t* payload, size_t payload_len,
+                                      int rate, int width, int channels) {
+    if (fd < 0 || !payload || payload_len == 0) {
+        return false;
     }
-    int fd = active_fd_.load();
-    if (fd < 0 || !satellite_running_.load() || !streaming_mic_.load()) {
-        // Discard stale mic packets while paused/restarting so they don't accumulate
-        return true;
-    }
-
-    int rate = packet->sample_rate > 0 ? packet->sample_rate : 16000;
-    int width = packet->sample_width > 0 ? packet->sample_width : 2;
-    int channels = packet->channels > 0 ? packet->channels : 1;
 
     cJSON* data = cJSON_CreateObject();
     cJSON_AddNumberToObject(data, "rate", rate);
@@ -368,15 +431,399 @@ bool WyomingProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     cJSON_AddNumberToObject(data, "channels", channels);
     cJSON_AddNumberToObject(data, "timestamp", mic_timestamp_ms_);
 
-    bool ok = SendEvent(fd, "audio-chunk", data, packet->payload.data(), packet->payload.size());
+    bool ok = SendEvent(fd, "audio-chunk", data, payload, payload_len);
     cJSON_Delete(data);
 
     if (ok) {
-        size_t samples = packet->payload.size() / static_cast<size_t>(width * channels);
+        size_t samples = payload_len / static_cast<size_t>(width * channels);
         mic_timestamp_ms_ += static_cast<uint32_t>((samples * 1000) / static_cast<size_t>(rate));
         tx_audio_chunks_.fetch_add(1);
     }
     return ok;
+}
+
+bool WyomingProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+    if (!packet || packet->payload.empty()) {
+        return true;
+    }
+    int fd = active_fd_.load();
+    if (fd < 0 || !satellite_running_.load()) {
+        // Discard stale mic packets while paused/restarting so they don't accumulate
+        return true;
+    }
+    if (smart_listen_active_.load()) {
+        return HandleSmartAudioFrame(std::move(packet));
+    }
+    if (!streaming_mic_.load()) {
+        return true;
+    }
+
+    int rate = packet->sample_rate > 0 ? packet->sample_rate : 16000;
+    int width = packet->sample_width > 0 ? packet->sample_width : 2;
+    int channels = packet->channels > 0 ? packet->channels : 1;
+    return SendRawPcmChunk(fd, packet->payload.data(), packet->payload.size(), rate, width, channels);
+}
+
+void WyomingProtocol::ResetSmartListenStateLocked() {
+    smart_listen_active_.store(false);
+    smart_state_ = SmartListenState::kIdle;
+    chime_wait_start_us_ = 0;
+    chime_empty_since_us_ = 0;
+    chime_saw_playback_ = false;
+    wait_speech_start_us_ = 0;
+    capture_start_us_ = 0;
+    onset_speech_frames_ = 0;
+    active_speech_ms_ = 0;
+    silence_run_ms_ = 0;
+    sent_pause_ms_ = 0;
+    pause_count_ = 0;
+    preroll_frames_.clear();
+    pause_resume_frame_.reset();
+}
+
+void WyomingProtocol::ResetSmartListenState() {
+    std::lock_guard<std::mutex> lock(smart_mutex_);
+    pending_wake_word_.clear();
+    ResetSmartListenStateLocked();
+}
+
+int WyomingProtocol::ComputeAdaptiveSilenceMsLocked(const SmartListenConfig& cfg) const {
+    int threshold = cfg.silence_timeout_ms;
+
+    // 1. Short/incomplete opening protection (e.g. "Um...", "Hey...", "Why do...")
+    if (active_speech_ms_ < 900) {
+        threshold += 1000;
+    } else if (active_speech_ms_ < 1800) {
+        threshold += 500;
+    }
+
+    // 2. Hesitation-cadence adaptation: if the speaker already paused to think and kept going,
+    // give additional breathing room for subsequent mid-sentence pauses.
+    if (pause_count_ > 0) {
+        threshold += std::min(pause_count_ * 400, 1000);
+    }
+
+    // 3. Fluent long-utterance snappiness: if they spoke smoothly for >=4.5s with zero pauses,
+    // respond a bit faster once they stop.
+    if (active_speech_ms_ >= 4500 && pause_count_ == 0) {
+        threshold = std::max(threshold - 300, 1000);
+    }
+
+    return std::clamp(threshold, 600, 4200);
+}
+
+void WyomingProtocol::FinishSmartCaptureLocked(int fd, const char* reason) {
+    if (fd >= 0 && streaming_mic_.exchange(false)) {
+        // Send a short clean trailing silence tail (~180-240ms on top of the 180ms pause tail)
+        // so Whisper/STT preserves final consonants, then close the stream immediately.
+        if (pause_resume_frame_ && !pause_resume_frame_->payload.empty()) {
+            int rate = pause_resume_frame_->sample_rate > 0 ? pause_resume_frame_->sample_rate : 16000;
+            int width = pause_resume_frame_->sample_width > 0 ? pause_resume_frame_->sample_width : 2;
+            int channels = pause_resume_frame_->channels > 0 ? pause_resume_frame_->channels : 1;
+            SendRawPcmChunk(fd, pause_resume_frame_->payload.data(), pause_resume_frame_->payload.size(),
+                            rate, width, channels);
+        }
+        static const uint8_t kZeroFrame[1920] = {};  // 60ms @ 16kHz 16-bit mono
+        for (int i = 0; i < kTrailingSilenceFrames; ++i) {
+            SendRawPcmChunk(fd, kZeroFrame, sizeof(kZeroFrame), 16000, 2, 1);
+        }
+        cJSON* stop_data = cJSON_CreateObject();
+        cJSON_AddNumberToObject(stop_data, "timestamp", mic_timestamp_ms_);
+        SendEvent(fd, "audio-stop", stop_data);
+        cJSON_Delete(stop_data);
+    }
+
+    ESP_LOGW(TAG, "Smart listen finished (%s): speech=%dms, pauses=%d, silence=%dms, sent=%ums -> audio-stop",
+             reason, active_speech_ms_, pause_count_, silence_run_ms_,
+             static_cast<unsigned>(mic_timestamp_ms_));
+    pending_wake_word_.clear();
+    ResetSmartListenStateLocked();
+    SetStateString("Thinking");
+}
+
+bool WyomingProtocol::HandleSmartAudioFrame(std::unique_ptr<AudioStreamPacket> packet) {
+    const int fd = active_fd_.load();
+    if (fd < 0 || !satellite_running_.load()) {
+        ResetSmartListenState();
+        return true;
+    }
+
+    const int rate = packet->sample_rate > 0 ? packet->sample_rate : 16000;
+    const int width = packet->sample_width > 0 ? packet->sample_width : 2;
+    const int channels = packet->channels > 0 ? packet->channels : 1;
+    const size_t samples = packet->payload.size() / static_cast<size_t>(width * channels);
+    const int frame_ms = (samples > 0 && rate > 0)
+                             ? std::max(10, static_cast<int>((samples * 1000) / static_cast<size_t>(rate)))
+                             : 60;
+
+    float zcr = 0.0f;
+    const float rms = ComputeFrameRms(packet->payload.data(), packet->payload.size(), zcr);
+    const int64_t now_us = esp_timer_get_time();
+    const SmartListenConfig cfg = GetSmartListenConfig();
+
+    bool ok = true;
+    bool schedule_idle = false;
+    bool schedule_thinking = false;
+
+    {
+        std::lock_guard<std::mutex> lock(smart_mutex_);
+        if (!smart_listen_active_.load() || smart_state_ == SmartListenState::kIdle) {
+            return true;
+        }
+
+        // Phase 1: Wait for wake chime playback + acoustic decay tail so the chime never triggers VAD
+        if (smart_state_ == SmartListenState::kWaitChime) {
+            const bool playback_empty = Application::GetInstance().GetAudioService().IsPlaybackEmpty();
+            if (!playback_empty) {
+                chime_saw_playback_ = true;
+                chime_empty_since_us_ = 0;
+                return true;
+            }
+            if (chime_empty_since_us_ == 0) {
+                chime_empty_since_us_ = now_us;
+            }
+            bool chime_done = false;
+            if (chime_saw_playback_) {
+                const int64_t post_empty_us = now_us - chime_empty_since_us_;
+                chime_done = (post_empty_us >= kChimeDecayTailUs && !packet->vad_speech) ||
+                             (post_empty_us >= kChimeMaxDecayTailUs);
+            } else {
+                chime_done = (now_us - chime_wait_start_us_) >= kChimeArmGraceUs;
+            }
+            if (!chime_done) {
+                return true;
+            }
+
+            smart_state_ = SmartListenState::kWaitSpeech;
+            wait_speech_start_us_ = now_us;
+            onset_speech_frames_ = 0;
+            noise_floor_rms_ = std::clamp(rms, 40.0f, 800.0f);
+            noise_floor_frames_ = 1;
+            last_noise_floor_rms_.store(noise_floor_rms_);
+            preroll_frames_.clear();
+            SetStateString("Waiting for Speech");
+            ESP_LOGI(TAG, "Smart listen armed: waiting up to %d ms for speech (noise_rms=%.0f)",
+                     cfg.wait_timeout_ms, noise_floor_rms_);
+        }
+
+        // Phase 2: Patient pre-speech wait (default 8s) with rolling 720ms pre-roll ring buffer
+        if (smart_state_ == SmartListenState::kWaitSpeech) {
+#if CONFIG_USE_AUDIO_PROCESSOR && !CONFIG_USE_DEVICE_AEC
+            const bool afe_voice = packet->vad_speech && (rms >= 40.0f);
+            const bool strong_voice = afe_voice && (rms >= std::max(noise_floor_rms_ * 2.0f, 180.0f));
+#else
+            const bool afe_voice = (rms >= std::max(noise_floor_rms_ * 2.5f, 280.0f)) &&
+                                   (zcr >= 0.015f && zcr <= 0.45f);
+            const bool strong_voice = afe_voice && (rms >= std::max(noise_floor_rms_ * 3.5f, 450.0f));
+#endif
+            if (!afe_voice) {
+                float alpha = (noise_floor_frames_ < 5) ? 0.25f : (rms > noise_floor_rms_ ? 0.01f : 0.04f);
+                noise_floor_rms_ = std::clamp(noise_floor_rms_ * (1.0f - alpha) + rms * alpha, 30.0f, 1500.0f);
+                ++noise_floor_frames_;
+                last_noise_floor_rms_.store(noise_floor_rms_);
+            }
+
+            preroll_frames_.push_back(std::move(packet));
+            while (preroll_frames_.size() > kMaxPrerollFrames) {
+                preroll_frames_.pop_front();
+            }
+
+            if (afe_voice) {
+                ++onset_speech_frames_;
+                const int needed_frames = strong_voice ? 2 : 3;  // 120ms clear voice, 180ms soft voice
+                if (onset_speech_frames_ >= needed_frames) {
+                    // Speech confirmed: notify HA of deferred local wake word, start ASR pipeline,
+                    // and flush the 720ms pre-roll buffer so opening syllables are preserved.
+                    if (!pending_wake_word_.empty()) {
+                        cJSON* det = cJSON_CreateObject();
+                        cJSON_AddStringToObject(det, "name", pending_wake_word_.c_str());
+                        cJSON_AddNumberToObject(det, "timestamp", 0);
+                        SendEvent(fd, "detection", det);
+                        cJSON_Delete(det);
+                        pending_wake_word_.clear();
+                    }
+                    StartPipelineLocked(false);
+                    for (auto& pre : preroll_frames_) {
+                        if (pre && !pre->payload.empty()) {
+                            int pr = pre->sample_rate > 0 ? pre->sample_rate : 16000;
+                            int pw = pre->sample_width > 0 ? pre->sample_width : 2;
+                            int pc = pre->channels > 0 ? pre->channels : 1;
+                            if (!SendRawPcmChunk(fd, pre->payload.data(), pre->payload.size(), pr, pw, pc)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    preroll_frames_.clear();
+
+                    smart_state_ = SmartListenState::kCapturingSpeech;
+                    capture_start_us_ = now_us;
+                    active_speech_ms_ = onset_speech_frames_ * frame_ms;
+                    silence_run_ms_ = 0;
+                    sent_pause_ms_ = 0;
+                    pause_count_ = 0;
+                    pause_resume_frame_.reset();
+                    last_adaptive_silence_ms_.store(ComputeAdaptiveSilenceMsLocked(cfg));
+                    SetStateString("Hearing Speech");
+                    ESP_LOGW(TAG, "Smart listen speech onset after %lld ms (rms=%.0f, noise=%.0f) -> HA pipeline started",
+                             static_cast<long long>((now_us - wait_speech_start_us_) / 1000LL),
+                             rms, noise_floor_rms_);
+                }
+            } else {
+                onset_speech_frames_ = 0;
+                if (now_us - wait_speech_start_us_ >= static_cast<int64_t>(cfg.wait_timeout_ms) * 1000LL) {
+                    ESP_LOGW(TAG, "Smart listen pre-speech timeout (%d ms) -> returning to standby",
+                             cfg.wait_timeout_ms);
+                    pending_wake_word_.clear();
+                    ResetSmartListenStateLocked();
+                    SetStateString(wake_mode_.load() == WakeMode::kLocalWakeWord
+                                       ? "Wake Listening (Local)"
+                                       : "Ready");
+                    schedule_idle = true;
+                }
+            }
+        } else if (smart_state_ == SmartListenState::kCapturingSpeech) {
+            // Phase 3: Active speech capture with pause compaction & adaptive endpointing
+#if CONFIG_USE_AUDIO_PROCESSOR && !CONFIG_USE_DEVICE_AEC
+            const bool afe_voice = packet->vad_speech && (rms >= 35.0f);
+            const bool energy_voice = (rms >= std::max(noise_floor_rms_ * 3.0f, 350.0f)) &&
+                                      (zcr >= 0.015f && zcr <= 0.45f);
+            const bool is_speech = afe_voice || energy_voice;
+#else
+            const bool is_speech = (rms >= std::max(noise_floor_rms_ * 2.2f, 240.0f)) &&
+                                   (zcr >= 0.015f && zcr <= 0.45f);
+#endif
+            if (!is_speech) {
+                float alpha = (rms > noise_floor_rms_) ? 0.008f : 0.03f;
+                noise_floor_rms_ = std::clamp(noise_floor_rms_ * (1.0f - alpha) + rms * alpha, 30.0f, 1500.0f);
+                last_noise_floor_rms_.store(noise_floor_rms_);
+            }
+
+            if (is_speech) {
+                if (silence_run_ms_ >= kHesitationPauseMs) {
+                    ++pause_count_;
+                    ESP_LOGI(TAG, "Smart listen resumed after %d ms pause (hesitation #%d)",
+                             silence_run_ms_, pause_count_);
+                }
+                if (pause_resume_frame_ && !pause_resume_frame_->payload.empty()) {
+                    int pr = pause_resume_frame_->sample_rate > 0 ? pause_resume_frame_->sample_rate : 16000;
+                    int pw = pause_resume_frame_->sample_width > 0 ? pause_resume_frame_->sample_width : 2;
+                    int pc = pause_resume_frame_->channels > 0 ? pause_resume_frame_->channels : 1;
+                    SendRawPcmChunk(fd, pause_resume_frame_->payload.data(),
+                                    pause_resume_frame_->payload.size(), pr, pw, pc);
+                    pause_resume_frame_.reset();
+                }
+                silence_run_ms_ = 0;
+                sent_pause_ms_ = 0;
+                active_speech_ms_ += frame_ms;
+                last_adaptive_silence_ms_.store(ComputeAdaptiveSilenceMsLocked(cfg));
+                ok = SendRawPcmChunk(fd, packet->payload.data(), packet->payload.size(),
+                                     rate, width, channels);
+            } else {
+                silence_run_ms_ += frame_ms;
+                if (sent_pause_ms_ < kMaxStreamedPauseMs) {
+                    ok = SendRawPcmChunk(fd, packet->payload.data(), packet->payload.size(),
+                                         rate, width, channels);
+                    sent_pause_ms_ += frame_ms;
+                } else {
+                    // Hold back long internal silence so HA's server-side VAD doesn't cut off
+                    // mid-question; retain the latest 60ms room-tone frame for smooth resume.
+                    pause_resume_frame_ = std::move(packet);
+                }
+
+                const int adaptive_sil_ms = ComputeAdaptiveSilenceMsLocked(cfg);
+                last_adaptive_silence_ms_.store(adaptive_sil_ms);
+                if (silence_run_ms_ >= adaptive_sil_ms) {
+                    FinishSmartCaptureLocked(fd, "adaptive_silence");
+                    schedule_thinking = true;
+                }
+            }
+
+            if (!schedule_thinking &&
+                (now_us - capture_start_us_ >= static_cast<int64_t>(cfg.max_listen_ms) * 1000LL)) {
+                FinishSmartCaptureLocked(fd, "max_duration");
+                schedule_thinking = true;
+            }
+        }
+    }
+
+    if (schedule_idle) {
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+        });
+    } else if (schedule_thinking) {
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.GetAudioService().EnableVoiceProcessing(false);
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->SetEmotion("thinking");
+                    display->SetStatus(Lang::Strings::THINKING());
+                }
+            }
+        });
+    }
+    return ok;
+}
+
+void WyomingProtocol::CheckSmartListenTimeout() {
+    if (!smart_listen_active_.load()) {
+        return;
+    }
+
+    const int64_t now_us = esp_timer_get_time();
+    const SmartListenConfig cfg = GetSmartListenConfig();
+    bool schedule_idle = false;
+    bool schedule_thinking = false;
+
+    {
+        std::lock_guard<std::mutex> lock(smart_mutex_);
+        if (!smart_listen_active_.load() || smart_state_ == SmartListenState::kIdle) {
+            return;
+        }
+        if (smart_state_ == SmartListenState::kWaitSpeech) {
+            if (now_us - wait_speech_start_us_ >= static_cast<int64_t>(cfg.wait_timeout_ms) * 1000LL) {
+                ESP_LOGW(TAG, "Smart listen pre-speech watchdog timeout (%d ms) -> standby",
+                         cfg.wait_timeout_ms);
+                pending_wake_word_.clear();
+                ResetSmartListenStateLocked();
+                SetStateString(wake_mode_.load() == WakeMode::kLocalWakeWord
+                                   ? "Wake Listening (Local)"
+                                   : "Ready");
+                schedule_idle = true;
+            }
+        } else if (smart_state_ == SmartListenState::kCapturingSpeech) {
+            if (now_us - capture_start_us_ >= static_cast<int64_t>(cfg.max_listen_ms) * 1000LL) {
+                FinishSmartCaptureLocked(active_fd_.load(), "watchdog_max_duration");
+                schedule_thinking = true;
+            }
+        }
+    }
+
+    if (schedule_idle) {
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+        });
+    } else if (schedule_thinking) {
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.GetAudioService().EnableVoiceProcessing(false);
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) {
+                    display->SetEmotion("thinking");
+                    display->SetStatus(Lang::Strings::THINKING());
+                }
+            }
+        });
+    }
 }
 
 bool WyomingProtocol::SendText(const std::string& /*text*/) {
@@ -431,6 +878,16 @@ void WyomingProtocol::TriggerListen() {
 }
 
 void WyomingProtocol::NotifyLocalWakeWord(const std::string& wake_word) {
+    const auto scfg = GetSmartListenConfig();
+    if (scfg.enabled && wake_mode_.load() != WakeMode::kHaWakeWord) {
+        // Defer sending 'detection' until speech actually begins so HA never receives
+        // an orphaned wake event if the user stays silent and times out locally.
+        std::lock_guard<std::mutex> lock(smart_mutex_);
+        pending_wake_word_ = wake_word;
+        SetStateString("Wake Word Detected (" + wake_word + ")");
+        return;
+    }
+
     int fd = active_fd_.load();
     if (fd >= 0 && satellite_running_.load()) {
         cJSON* data = cJSON_CreateObject();
@@ -440,6 +897,24 @@ void WyomingProtocol::NotifyLocalWakeWord(const std::string& wake_word) {
         cJSON_Delete(data);
     }
     SetStateString("Wake Word Detected (" + wake_word + ")");
+}
+
+WyomingProtocol::SmartListenConfig WyomingProtocol::GetSmartListenConfig() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return smart_cfg_;
+}
+
+bool WyomingProtocol::UpdateSmartListenConfig(const SmartListenConfig& cfg) {
+    const auto clamped = ClampSmartConfig(cfg);
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        smart_cfg_ = clamped;
+    }
+    SaveConfigToNvs();
+    ESP_LOGW(TAG, "Smart listen config updated: enabled=%d, wait=%dms, sil=%dms, max=%dms",
+             clamped.enabled ? 1 : 0, clamped.wait_timeout_ms,
+             clamped.silence_timeout_ms, clamped.max_listen_ms);
+    return true;
 }
 
 bool WyomingProtocol::UpdateConfig(const std::string& name, const std::string& area, int port, WakeMode wake_mode) {
@@ -528,12 +1003,15 @@ WyomingProtocol::StatusSnapshot WyomingProtocol::GetStatusSnapshot() const {
     snap.pings_replied = pings_replied_.load();
     snap.rx_audio_chunks = rx_audio_chunks_.load();
     snap.tx_audio_chunks = tx_audio_chunks_.load();
+    snap.noise_floor_rms = last_noise_floor_rms_.load();
+    snap.adaptive_silence_ms = last_adaptive_silence_ms_.load();
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         snap.port = port_;
         snap.name = name_;
         snap.area = area_;
         snap.hostname = hostname_;
+        snap.smart_listen = smart_cfg_;
     }
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
@@ -578,6 +1056,7 @@ void WyomingProtocol::CloseSlot(ClientSlot& slot) {
     if (was_active) {
         active_fd_.store(-1);
         satellite_running_.store(false);
+        ResetSmartListenState();
         pipeline_active_.store(false);
         pending_pipeline_restart_us_.store(0);
         streaming_mic_.store(false);
@@ -726,8 +1205,9 @@ void WyomingProtocol::ServerTask() {
                 }
             }
 
-            // Asynchronously check TTS playback completion and scheduled pipeline restarts
+            // Asynchronously check TTS playback completion, smart listen timeouts, and scheduled restarts
             CheckTtsPlaybackComplete();
+            CheckSmartListenTimeout();
             CheckPendingPipelineRestart();
         }
 
@@ -1195,6 +1675,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
     if (type == "pause-satellite") {
         ESP_LOGW(TAG, "Home Assistant paused satellite");
         satellite_running_.store(false);
+        ResetSmartListenState();
         pipeline_active_.store(false);
         pending_pipeline_restart_us_.store(0);
         streaming_mic_.store(false);
@@ -1249,6 +1730,9 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
 
     if (type == "voice-stopped") {
         SetStateString("Thinking");
+        if (wake_mode_.load() != WakeMode::kHaWakeWord) {
+            ResetSmartListenState();
+        }
         if (wake_mode_.load() != WakeMode::kHaWakeWord && streaming_mic_.exchange(false)) {
             cJSON* stop_data = cJSON_CreateObject();
             cJSON_AddNumberToObject(stop_data, "timestamp", mic_timestamp_ms_);
@@ -1281,6 +1765,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
             state_str_ = "Thinking";
         }
         if (wake_mode_.load() != WakeMode::kHaWakeWord) {
+            ResetSmartListenState();
             streaming_mic_.store(false);
         }
         cJSON* msg = cJSON_CreateObject();
@@ -1332,6 +1817,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
         }
         ESP_LOGI(TAG, "TTS audio-start: %d Hz, width=%d, ch=%d",
                  tts_sample_rate_, tts_sample_width_, tts_channels_);
+        ResetSmartListenState();
         streaming_mic_.store(false);
         pending_pipeline_restart_us_.store(0);
         receiving_tts_.store(true);
@@ -1400,6 +1886,7 @@ bool WyomingProtocol::HandleEvent(ClientSlot& slot, const std::string& type, con
         }
         receiving_tts_.store(false);
         waiting_for_playback_done_.store(false);
+        ResetSmartListenState();
         pipeline_active_.store(false);
         streaming_mic_.store(false);
         if (ha_wake) {

@@ -12,6 +12,7 @@ struct AudioStreamPacket {
     int frame_duration = 0;
     uint32_t timestamp = 0;
     bool is_pcm = false;
+    bool vad_speech = false;
     int channels = 1;
     int sample_width = 2;
     std::vector<uint8_t> payload;

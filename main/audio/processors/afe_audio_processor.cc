@@ -114,6 +114,7 @@ void AfeAudioProcessor::Stop() {
         afe_iface_->reset_buffer(afe_data_);
     }
     input_buffer_.clear();
+    is_speaking_ = false;
 }
 
 bool AfeAudioProcessor::IsRunning() {

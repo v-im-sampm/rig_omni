@@ -103,6 +103,9 @@ static DriveSlot g_drive_slots[HOVER_DRIVE_SRC_COUNT];
 static float g_smoothed_vx = 0.0f;
 static float g_smoothed_vyaw = 0.0f;
 static bool g_was_driving = false;
+static bool g_pos_hold_settling = false;
+static int64_t g_pos_brake_start_us = 0;
+static int64_t g_pos_settle_since_us = 0;
 static int64_t g_last_ctrl_us = 0;
 
 // Simple cascaded PID calculation (used if user switches balance_algo to PID)
@@ -321,6 +324,9 @@ void HoverSetEStop(bool estop) {
         g_smoothed_vx = 0.0f;
         g_smoothed_vyaw = 0.0f;
         g_was_driving = false;
+        g_pos_hold_settling = false;
+        g_pos_brake_start_us = 0;
+        g_pos_settle_since_us = 0;
         tor1 = 0.0f;
         tor2 = 0.0f;
         active_balance_u = 0.0f;
@@ -453,6 +459,9 @@ static void update_drive_inputs(float dt_sec, int64_t now_us) {
         g_smoothed_vx = 0.0f;
         g_smoothed_vyaw = 0.0f;
         g_was_driving = false;
+        g_pos_hold_settling = false;
+        g_pos_brake_start_us = 0;
+        g_pos_settle_since_us = 0;
         return;
     }
 
@@ -497,16 +506,47 @@ static void update_drive_inputs(float dt_sec, int64_t now_us) {
         g_smoothed_vyaw = 0.0f;
     }
 
-    const bool driving_now = (fabsf(g_smoothed_vx) > 0.2f || fabsf(g_smoothed_vyaw) > 0.5f);
-    if (fabsf(g_smoothed_vx) > 0.2f) {
-        // Track position while driving so position-hold does not fight forward/reverse velocity
+    const bool vx_driving = (fabsf(g_smoothed_vx) > 0.2f);
+    const bool vyaw_driving = (fabsf(g_smoothed_vyaw) > 0.5f);
+    const bool driving_now = vx_driving || vyaw_driving;
+
+    if (vx_driving) {
+        // Track position while driving so position-hold does not fight forward/reverse velocity,
+        // and defer latching stable_pos until physical braking finishes.
         stable_pos = wheel_x;
-    } else if (g_was_driving && !driving_now) {
-        // Latch current wheel position cleanly when releasing sticks
+        g_pos_hold_settling = true;
+        g_pos_brake_start_us = 0;
+        g_pos_settle_since_us = 0;
+    } else if (g_pos_hold_settling) {
+        // Keep tracking wheel_x while decelerating so lqr_k0 doesn't slingshot her backward.
         stable_pos = wheel_x;
+        if (g_pos_brake_start_us == 0) {
+            g_pos_brake_start_us = now_us;
+        }
+        const bool physically_settled =
+            (fabsf(wheek_vx) < 6.0f &&
+             fabsf(pitch - active_pitch_ref) < 4.0f &&
+             fabsf(dq) < 25.0f);
+        if (physically_settled) {
+            if (g_pos_settle_since_us == 0) {
+                g_pos_settle_since_us = now_us;
+            }
+        } else {
+            g_pos_settle_since_us = 0;
+        }
+        const bool settle_hold_done =
+            (g_pos_settle_since_us > 0 && (now_us - g_pos_settle_since_us >= 150LL * 1000));
+        const bool settle_timeout =
+            (now_us - g_pos_brake_start_us >= 1200LL * 1000);
+        if (settle_hold_done || settle_timeout) {
+            stable_pos = wheel_x;
+            g_pos_hold_settling = false;
+            g_pos_brake_start_us = 0;
+            g_pos_settle_since_us = 0;
+        }
     }
 
-    if (fabsf(g_smoothed_vyaw) > 0.5f) {
+    if (vyaw_driving) {
         stable_yaw += g_smoothed_vyaw * dt_sec;
         yaw_ctrl_time = static_cast<float>(now_us / 1000.0);
     }
@@ -527,8 +567,13 @@ void update_state() {
         stable_flag = 1;
     }
 
-    if (stable_flag == 0 || !g_tuning.pos_hold_enable) {
+    if (stable_flag == 0 || !g_tuning.pos_hold_enable || robot_state == 0) {
         stable_pos = wheel_x;
+        if (robot_state == 0) {
+            g_pos_hold_settling = false;
+            g_pos_brake_start_us = 0;
+            g_pos_settle_since_us = 0;
+        }
     }
     if ((fabsf(stable_pos - wheel_x) > g_tuning.pos_hold_max_err || fabsf(pitch) > 30.0f) && stable_flag) {
         stable_flag = 0;
@@ -599,6 +644,9 @@ void robot_control() {
         stable_pos = wheel_x;
         stable_yaw = yaw - q_head;
         gimbal_pitch_latched = false;
+        g_pos_hold_settling = false;
+        g_pos_brake_start_us = 0;
+        g_pos_settle_since_us = 0;
     }
 
     update_state();

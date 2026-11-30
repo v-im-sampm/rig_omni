@@ -188,6 +188,10 @@ static cJSON* build_config_json() {
         cJSON_AddStringToObject(wj, "area", snap.area.c_str());
         cJSON_AddNumberToObject(wj, "port", snap.port);
         cJSON_AddNumberToObject(wj, "wake_mode", static_cast<int>(snap.wake_mode));
+        cJSON_AddBoolToObject(wj, "smart_vad", snap.smart_listen.enabled);
+        cJSON_AddNumberToObject(wj, "wait_timeout_ms", snap.smart_listen.wait_timeout_ms);
+        cJSON_AddNumberToObject(wj, "silence_timeout_ms", snap.smart_listen.silence_timeout_ms);
+        cJSON_AddNumberToObject(wj, "max_listen_ms", snap.smart_listen.max_listen_ms);
         cJSON_AddItemToObject(root, "wyoming", wj);
     }
 #endif
@@ -360,6 +364,12 @@ static esp_err_t status_handler(httpd_req_t* req) {
         cJSON_AddNumberToObject(wj, "pings", snap.pings_replied);
         cJSON_AddNumberToObject(wj, "rx_chunks", snap.rx_audio_chunks);
         cJSON_AddNumberToObject(wj, "tx_chunks", snap.tx_audio_chunks);
+        cJSON_AddBoolToObject(wj, "smart_vad", snap.smart_listen.enabled);
+        cJSON_AddNumberToObject(wj, "wait_timeout_ms", snap.smart_listen.wait_timeout_ms);
+        cJSON_AddNumberToObject(wj, "silence_timeout_ms", snap.smart_listen.silence_timeout_ms);
+        cJSON_AddNumberToObject(wj, "max_listen_ms", snap.smart_listen.max_listen_ms);
+        cJSON_AddNumberToObject(wj, "noise_floor_rms", snap.noise_floor_rms);
+        cJSON_AddNumberToObject(wj, "adaptive_silence_ms", snap.adaptive_silence_ms);
         cJSON_AddItemToObject(root, "wyoming", wj);
     }
 #endif
@@ -596,6 +606,28 @@ static esp_err_t config_post_handler(httpd_req_t* req) {
                 }
             }
             wy->UpdateConfig(name, area, port, mode);
+
+            auto scfg = snap.smart_listen;
+            bool smart_dirty = false;
+            if (cJSON* it = cJSON_GetObjectItem(wj, "smart_vad"); cJSON_IsBool(it)) {
+                scfg.enabled = cJSON_IsTrue(it);
+                smart_dirty = true;
+            }
+            if (cJSON* it = cJSON_GetObjectItem(wj, "wait_timeout_ms"); cJSON_IsNumber(it)) {
+                scfg.wait_timeout_ms = it->valueint;
+                smart_dirty = true;
+            }
+            if (cJSON* it = cJSON_GetObjectItem(wj, "silence_timeout_ms"); cJSON_IsNumber(it)) {
+                scfg.silence_timeout_ms = it->valueint;
+                smart_dirty = true;
+            }
+            if (cJSON* it = cJSON_GetObjectItem(wj, "max_listen_ms"); cJSON_IsNumber(it)) {
+                scfg.max_listen_ms = it->valueint;
+                smart_dirty = true;
+            }
+            if (smart_dirty) {
+                wy->UpdateSmartListenConfig(scfg);
+            }
         }
     }
 #endif

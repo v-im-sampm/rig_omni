@@ -305,6 +305,7 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
       <div class="kv"><span>Endpoint</span><span class="mono" id="wyAddr">--</span></div>
       <div class="kv"><span>mDNS Hostname</span><span class="mono" id="wyHost">--</span></div>
       <div class="kv"><span>Pings / TX / RX Chunks</span><span class="mono" id="wyStats">--</span></div>
+      <div class="kv"><span>Smart Listening (Noise / Pause)</span><span class="mono" id="wySmartStat">--</span></div>
       <div class="kv"><span>Last STT Transcript</span><span id="wyStt">--</span></div>
       <div class="kv"><span>Last Assistant Reply</span><span id="wyTts">--</span></div>
       <div class="kv"><span>Last Error</span><span style="color:var(--danger)" id="wyErr">--</span></div>
@@ -336,6 +337,31 @@ main{max-width:1160px;margin:0 auto;padding:14px;}
           <option value="1">Home Assistant Wake Word (Continuous Streaming)</option>
           <option value="0">Manual Trigger Only (Button / Web UI)</option>
         </select>
+      </div>
+      <h3 style="margin-top:12px;">Smart Voice Listening (Adaptive VAD)</h3>
+      <label class="toggle" style="margin:6px 0 8px 0;">
+        <input type="checkbox" id="wy_smart_vad" checked>
+        <span>Wait for speech after chime &amp; prevent mid-sentence cutoffs</span>
+      </label>
+      <div class="param-list">
+        <div class="param">
+          <label>Wait for Speech (s)</label>
+          <input type="range" id="wy_wait_r" min="3.0" max="15.0" step="0.5" value="8.0" oninput="$('wy_wait_n').value=parseFloat(this.value).toFixed(1)">
+          <input type="number" id="wy_wait_n" min="3.0" max="15.0" step="0.5" value="8.0" oninput="$('wy_wait_r').value=this.value">
+        </div>
+        <div class="param">
+          <label>End-of-Speech Pause (s)</label>
+          <input type="range" id="wy_sil_r" min="0.6" max="4.0" step="0.1" value="1.8" oninput="$('wy_sil_n').value=parseFloat(this.value).toFixed(1)">
+          <input type="number" id="wy_sil_n" min="0.6" max="4.0" step="0.1" value="1.8" oninput="$('wy_sil_r').value=this.value">
+        </div>
+        <div class="param">
+          <label>Max Question Length (s)</label>
+          <input type="range" id="wy_max_r" min="10" max="45" step="1" value="25" oninput="$('wy_max_n').value=this.value">
+          <input type="number" id="wy_max_n" min="10" max="45" step="1" value="25" oninput="$('wy_max_r').value=this.value">
+        </div>
+      </div>
+      <div class="note" style="margin-bottom:8px;">
+        Waits quietly after &ldquo;Hey Kira&rdquo; before starting Home Assistant STT, compacts thinking pauses so Home Assistant won&rsquo;t cut off mid-question, and automatically extends patience after short starts (&ldquo;Um&hellip;&rdquo;) or hesitations.
       </div>
       <div class="btn-row">
         <button class="btn primary" onclick="saveWyoming()">Apply &amp; Save Wyoming Config</button>
@@ -619,6 +645,22 @@ function syncConfigToInputs(cfg){
     $('wy_area').value=cfg.wyoming.area||'';
     $('wy_port').value=cfg.wyoming.port||10700;
     $('wy_wake').value=(cfg.wyoming.wake_mode!==undefined)?cfg.wyoming.wake_mode:2;
+    if(cfg.wyoming.smart_vad!==undefined) $('wy_smart_vad').checked=!!cfg.wyoming.smart_vad;
+    if(cfg.wyoming.wait_timeout_ms!==undefined){
+      const ws=(cfg.wyoming.wait_timeout_ms/1000).toFixed(1);
+      if(document.activeElement!==$('wy_wait_r')) $('wy_wait_r').value=ws;
+      if(document.activeElement!==$('wy_wait_n')) $('wy_wait_n').value=ws;
+    }
+    if(cfg.wyoming.silence_timeout_ms!==undefined){
+      const ss=(cfg.wyoming.silence_timeout_ms/1000).toFixed(1);
+      if(document.activeElement!==$('wy_sil_r')) $('wy_sil_r').value=ss;
+      if(document.activeElement!==$('wy_sil_n')) $('wy_sil_n').value=ss;
+    }
+    if(cfg.wyoming.max_listen_ms!==undefined){
+      const ms=Math.round(cfg.wyoming.max_listen_ms/1000);
+      if(document.activeElement!==$('wy_max_r')) $('wy_max_r').value=ms;
+      if(document.activeElement!==$('wy_max_n')) $('wy_max_n').value=ms;
+    }
   }
   if(cfg.wake_word){
     const c=cfg.wake_word.cutoff!==undefined?cfg.wake_word.cutoff:0.85;
@@ -912,7 +954,11 @@ async function saveWyoming(){
     name:$('wy_name').value.trim()||'RIG Hover',
     area:$('wy_area').value.trim(),
     port:parseInt($('wy_port').value)||10700,
-    wake_mode:Number.isNaN(parseInt($('wy_wake').value))?2:parseInt($('wy_wake').value)
+    wake_mode:Number.isNaN(parseInt($('wy_wake').value))?2:parseInt($('wy_wake').value),
+    smart_vad:$('wy_smart_vad').checked,
+    wait_timeout_ms:Math.round((parseFloat($('wy_wait_n').value)||8.0)*1000),
+    silence_timeout_ms:Math.round((parseFloat($('wy_sil_n').value)||1.8)*1000),
+    max_listen_ms:Math.round((parseInt($('wy_max_n').value)||25)*1000)
   });
   toast('Wyoming settings saved');
 }
@@ -1165,6 +1211,15 @@ async function pollStatus(){
       $('wyAddr').textContent=`${s.system.ip}:${w.port}`;
       $('wyHost').textContent=`${w.hostname}.local`;
       $('wyStats').textContent=`${w.pings} / ${w.tx_chunks} / ${w.rx_chunks}`;
+      if($('wySmartStat')){
+        if(w.smart_vad){
+          const sil=((w.adaptive_silence_ms||w.silence_timeout_ms||1800)/1000).toFixed(1);
+          const nf=w.noise_floor_rms?Math.round(w.noise_floor_rms):0;
+          $('wySmartStat').textContent=`On (wait ${(w.wait_timeout_ms/1000).toFixed(1)}s, pause ${sil}s, noise ${nf})`;
+        }else{
+          $('wySmartStat').textContent='Off (HA server VAD)';
+        }
+      }
       $('wyStt').textContent=w.last_transcript||'--';
       $('wyTts').textContent=w.last_response||'--';
       $('wyErr').textContent=w.last_error||'None';

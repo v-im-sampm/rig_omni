@@ -96,6 +96,7 @@ struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
     uint32_t timestamp;
+    bool vad_speech = false;
 };
 
 struct DebugStatistics {
